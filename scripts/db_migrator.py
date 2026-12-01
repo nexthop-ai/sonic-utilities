@@ -15,6 +15,22 @@ from utilities_common.helper import update_config
 INIT_CFG_FILE = '/etc/sonic/init_cfg.json'
 MINIGRAPH_FILE = '/etc/sonic/minigraph.xml'
 GOLDEN_CFG_FILE = '/etc/sonic/golden_config_db.json'
+<<<<<<< HEAD
+=======
+CONFIG_DB_FILE = '/etc/sonic/config_db.json'
+YANG_DIR = '/usr/local/yang-models'
+# The login banner init_cfg seeds, naming the Debian release of its image
+DEFAULT_BANNER_LOGIN = re.compile(r'Debian GNU/Linux \d+')
+
+# A Broadcom SAI config with PFC DLD auto granularity on: its hardware PFC watchdog advertises
+# at most 1400 ms of detection time, where it advertised 1500 before. A config turning hardware
+# PFC deadlock detection off runs the software watchdog, which keeps the longer times.
+PFC_DLD_AUTO_GRANULARITY_RE = re.compile(rb'sai_pfc_dld_gran_auto_config\s*[:=]\s*1\b')
+PFC_DLDR_DISABLED_RE = re.compile(rb'sai_pfc_dldr_capability\s*[:=]\s*0\b')
+SAI_CONFIG_SUFFIXES = ('.yaml', '.yml', '.j2', '.bcm')
+PFC_WD_HW_DETECTION_TIME_MAX = 1400
+PFC_WD_HW_DETECTION_TIME_PREVIOUS_MAX = 1500
+>>>>>>> faa04c53 (NOS-24075: [db_migrator] give upgraded switches the init_cfg default login banner (#1443))
 
 # mock the redis for unit test purposes #
 try:
@@ -966,6 +982,945 @@ class DBMigrator():
                 log.log_info(f"Migrating STATE_DB {state_db_key}, ecn mode: {ecn_mode} -> copy_from_outer")
                 self.stateDB.set(self.stateDB.STATE_DB, state_db_key, 'ecn_mode', 'copy_from_outer')
 
+<<<<<<< HEAD
+=======
+    def config_file_path(self, suffix=''):
+        """The saved config file for this migrator's namespace."""
+        if not self.namespace:
+            return CONFIG_DB_FILE + suffix
+        asic_id = self.namespace[len(NAMESPACE_PREFIX):]
+        root, ext = os.path.splitext(CONFIG_DB_FILE)
+        return '{}{}{}{}'.format(root, asic_id, ext, suffix)
+
+    def read_config_file(self, path):
+        """Load a ConfigDB-shaped file, unwrapping the host scope if present."""
+        if not os.path.isfile(path):
+            return {}
+        try:
+            with open(path) as f:
+                config = json.load(f)
+        except Exception as e:
+            log.log_error('Failed to read {}: {}'.format(path, str(e)))
+            return {}
+        if not isinstance(config, dict):
+            return {}
+        # Multi-asic files are keyed by scope; a namespaced migrator was already
+        # handed its own file, so only the host scope needs unwrapping.
+        if not self.namespace and HOST_NAMESPACE in config:
+            host = config.get(HOST_NAMESPACE)
+            return host if isinstance(host, dict) else {}
+        return config
+
+    def quarantine_config(self):
+        """
+        Load the configuration 'config reload' dropped because this image's
+        YANG models reject it, for this migrator's namespace. Returns an empty dict when
+        there is none, which is the normal case.
+        """
+        return self.read_config_file(
+            self.config_file_path(CONFIG_DB_QUARANTINE_SUFFIX))
+
+    def saved_config(self):
+        """
+        The config file on disk, which is where a value somebody chose lives.
+
+        CONFIG_DB is no substitute: 'config reload' loads this image's init_cfg
+        into it before db_migrator runs, so an entry there may be nothing more
+        than the image default.
+        """
+        return self.read_config_file(self.config_file_path())
+
+    def migrate_remove_switchport_mode(self):
+        """
+        Drop the mode field from PORT and PORTCHANNEL rows. Nothing reads it: the
+        switchport mode is derived from VLAN membership.
+        """
+        for table in ("PORT", "PORTCHANNEL"):
+            try:
+                entries = self.configDB.get_table(table)
+            except Exception as e:
+                log.log_error(f"Failed to read {table} table: {str(e)}")
+                continue
+
+            for name, data in entries.items():
+                if "mode" not in data:
+                    continue
+                mode = data["mode"]
+                updated = {field: value for field, value in data.items() if field != "mode"}
+                try:
+                    self.configDB.set_entry(table, name, updated)
+                    log.log_notice(f"Removed mode {mode} from {table} {name}")
+                except Exception as e:
+                    log.log_error(f"Failed to remove mode from {table} {name}: {str(e)}")
+
+    def migrate_switch_trimming_fixed_size(self):
+        """
+        Drop size from SWITCH_TRIMMING|GLOBAL on platforms whose packet trim size
+        is fixed (trimming_capabilities.trim_size_fixed in feature_capabilities.json).
+        The platform model marks the field not-supported there, so a saved size
+        fails every validation on the switch; the ASIC keeps its fixed size.
+        """
+        entry = self.configDB.get_entry("SWITCH_TRIMMING", "GLOBAL")
+        if "size" not in entry:
+            return
+
+        try:
+            path = os.path.join(device_info.get_path_to_platform_dir(), "feature_capabilities.json")
+            with open(path) as f:
+                fixed = json.load(f).get("trimming_capabilities", {}).get("trim_size_fixed")
+        except Exception as e:
+            log.log_info(f"No fixed packet trim size for this platform: {str(e)}")
+            return
+        if fixed is None:
+            return
+
+        size = entry["size"]
+        updated = {field: value for field, value in entry.items() if field != "size"}
+        try:
+            # A row left without fields is removed: the ASIC defaults apply, as for an absent row
+            self.configDB.set_entry("SWITCH_TRIMMING", "GLOBAL", updated or None)
+            log.log_notice(f"Removed size {size} from SWITCH_TRIMMING|GLOBAL: "
+                           f"the packet trim size is fixed at {fixed} bytes on this platform")
+        except Exception as e:
+            log.log_error(f"Failed to remove size from SWITCH_TRIMMING|GLOBAL: {str(e)}")
+
+    def migrate_pfc_asym_unsupported(self):
+        """
+        Set PORT pfc_asym "on" back to "off". Asymmetric PFC is unsupported and
+        sonic-port.yang accepts only "off", so a saved "on" fails every validation
+        of the config, which blocks every GCU patch on the switch.
+        """
+        for port, entry in self.configDB.get_table("PORT").items():
+            if entry.get("pfc_asym") != "on":
+                continue
+            try:
+                self.configDB.mod_entry("PORT", port, {"pfc_asym": "off"})
+                log.log_notice(f"Set pfc_asym to off on {port}: asymmetric PFC is not supported")
+            except Exception as e:
+                log.log_error(f"Failed to set pfc_asym to off on {port}: {str(e)}")
+
+    def migrate_headroom_type_outside_dynamic_model(self):
+        """
+        Drop a BUFFER_PROFILE headroom_type other than "static" when the buffer
+        model is not dynamic (see drop_headroom_type_outside_dynamic_model):
+        sonic-buffer-profile.yang refuses headroom_type dynamic there, so a saved
+        one would fail every validation of the config, which blocks every GCU
+        patch on the switch. An entry left without fields is removed.
+        """
+        config = {'DEVICE_METADATA': {'localhost': self.configDB.get_entry('DEVICE_METADATA', 'localhost')},
+                  BUFFER_PROFILE_TABLE: self.configDB.get_table(BUFFER_PROFILE_TABLE)}
+        kept, removed, _ = drop_headroom_type_outside_dynamic_model(config)
+        for name, dropped in sorted(removed.get(BUFFER_PROFILE_TABLE, {}).items()):
+            try:
+                self.configDB.set_entry(BUFFER_PROFILE_TABLE, name, kept[BUFFER_PROFILE_TABLE].get(name))
+                log.log_notice(f"Dropped headroom_type {dropped['headroom_type']} from {BUFFER_PROFILE_TABLE}|{name}: "
+                               "only the dynamic buffer model calculates headroom")
+            except Exception as e:
+                log.log_error(f"Failed to drop headroom_type from {BUFFER_PROFILE_TABLE}|{name}: {str(e)}")
+
+    def migrate_empty_bgp_auth_password(self):
+        """
+        Drop an empty auth_password from BGP_NEIGHBOR and BGP_PEER_GROUP when
+        this image's models refuse it (see tables_refusing_empty_bgp_auth_password):
+        a saved empty one would then fail every validation of the config, which
+        blocks every GCU patch on the switch. An entry left without fields is removed.
+        """
+        empty = [(table, key, entry) for table in BGP_AUTH_PASSWORD_TABLES
+                 for key, entry in self.configDB.get_table(table).items() if entry.get("auth_password") == ""]
+        if not empty:
+            return
+        sy = self.load_yang_models()
+        tables = tables_refusing_empty_bgp_auth_password(sy) if sy is not None else []
+        for table, key, entry in empty:
+            if table not in tables:
+                continue
+            name = "|".join(key) if isinstance(key, tuple) else key
+            try:
+                self.configDB.set_entry(table, key, {f: v for f, v in entry.items() if f != "auth_password"} or None)
+                log.log_notice(f"Dropped the empty auth_password from {table}|{name}")
+            except Exception as e:
+                log.log_error(f"Failed to drop the empty auth_password from {table}|{name}: {str(e)}")
+
+    def migrate_malformed_prefix_masklength_range(self):
+        """
+        Drop each PREFIX row whose masklength_range this image's models refuse
+        (see models_refuse_malformed_masklength_range): a saved one would then
+        fail every validation of the config, which blocks every GCU patch on the
+        switch. The range is part of the row's key, so no corrected row can take
+        its place, and FRR never held the entry.
+        """
+        refused = [(key, reason) for key in self.configDB.get_table(PREFIX_TABLE)
+                   for reason in [prefix_row_refusal(key)] if reason]
+        if not refused:
+            return
+        sy = self.load_yang_models()
+        if sy is None or not models_refuse_malformed_masklength_range(sy):
+            return
+        for key, reason in refused:
+            name = "|".join(key)
+            try:
+                self.configDB.set_entry(PREFIX_TABLE, key, None)
+                log.log_notice(f"Dropped {PREFIX_TABLE}|{name}: its masklength_range {reason}")
+            except Exception as e:
+                log.log_error(f"Failed to drop {PREFIX_TABLE}|{name}: {str(e)}")
+
+    def migrate_dangling_interface_references(self):
+        """
+        Repair each reference to an interface that this image's models refuse
+        because the row it names does not exist (see INTERFACE_REFERENCES and
+        plan_dangling_interface_repairs): the row, the field or the leaf-list
+        element goes, a row keyed off a dropped row (BGP_NEIGHBOR_AF under its
+        BGP_NEIGHBOR) goes with it, and so does a STATIC_ROUTE left without a
+        nexthop.
+        Breakouts on older images left such references behind, and one of them
+        fails every validation of the config, which blocks every GCU patch on
+        the switch.
+        """
+        config = {}
+
+        def read(tables):
+            for table in tables:
+                if table in config:
+                    continue
+                try:
+                    config[table] = self.configDB.get_table(table)
+                except Exception as e:
+                    log.log_error(f"Failed to read {table} table: {str(e)}")
+                    return False
+            return True
+
+        if not read(REFERENCE_TABLES + KNOWN_TARGETS) or not may_dangle(config):
+            return
+        sy = self.load_yang_models()
+        if sy is None:
+            return
+        try:
+            rules = interface_reference_rules(sy)
+        except Exception as e:
+            # A boot step: a model this code cannot read must not stop the migrations after it.
+            log.log_error(f"Could not derive interface reference rules from the YANG models: {str(e)}. "
+                          "References left unchanged")
+            return
+        targets = target_tables(rules)
+        if not read(targets + [STATIC_ROUTE_TABLE]):
+            return
+        if targets and not any(config[table] for table in targets):
+            # A switch always has ports, and an empty read is a broken database,
+            # not a reason to drop every reference.
+            log.log_warning(f"No rows in any of {', '.join(targets)}, so the interface references are left alone")
+            return
+        if any(ports_missing(config, rule) for rule in rules.values()):
+            # plan_dangling_interface_repairs skips each spec that targets PORT.
+            log.log_warning("No rows in PORT, so the references that may name a port are left alone")
+
+        dropped_nexthops = []
+        written = set()
+        unwritable = set()
+        replan = True
+        while replan:
+            # A row whose repair cannot be written stays, so the plan is made
+            # again keeping it, and the rows under it (BGP_NEIGHBOR_AF under
+            # its BGP_NEIGHBOR) stay too.
+            replan = False
+            for repair in plan_dangling_interface_repairs(config, rules, unwritable):
+                row = (repair.table, repair.key)
+                if row in written:
+                    continue
+                name = "|".join(repair.key) if isinstance(repair.key, tuple) else repair.key
+                try:
+                    if repair.entry is None:
+                        self.configDB.set_entry(repair.table, repair.key, None)
+                    else:
+                        self.configDB.set_entry(repair.table, repair.key, repair.entry or {"NULL": "NULL"})
+                except Exception as e:
+                    log.log_error(f"Failed to repair {repair.table}|{name}: {str(e)}")
+                    unwritable.add(row)
+                    replan = True
+                    break
+                written.add(row)
+                for reason in repair.reasons:
+                    log.log_warning(reason)
+                if repair.table == STATIC_ROUTE_NEXTHOP_TABLE and repair.entry is None:
+                    dropped_nexthops.append(repair.key)
+
+        left = {
+            STATIC_ROUTE_TABLE: config[STATIC_ROUTE_TABLE],
+            STATIC_ROUTE_NEXTHOP_TABLE: {key: entry for key, entry in config[STATIC_ROUTE_NEXTHOP_TABLE].items()
+                                         if key not in dropped_nexthops},
+        }
+        for route in orphaned_static_routes(left, dropped_nexthops):
+            name = "|".join(route) if isinstance(route, tuple) else route
+            try:
+                self.configDB.set_entry(STATIC_ROUTE_TABLE, route, None)
+                log.log_warning(orphaned_route_reason(route))
+            except Exception as e:
+                log.log_error(f"Failed to remove {STATIC_ROUTE_TABLE}|{name}: {str(e)}")
+
+    def migrate_snmp_vrf_conflicts(self):
+        """
+        Repair or drop each SNMP agent and trap row this image's models refuse
+        for its VRF, or for an empty port beside a port-161 row on the same
+        address (see models_refuse_snmp_vrf_conflicts), as 'config reload'
+        does for the saved file: a saved one would fail every validation of
+        the config, which blocks every GCU patch on the switch. This covers a
+        warm upgrade, which loads CONFIG_DB as it was, and any reload on a
+        branch that has no such split. plan_snmp_vrf_repairs decides each row,
+        and each repair is logged once its writes succeed.
+        """
+        tables = {}
+        for table in (SNMP_AGENT_TABLE, SNMP_TRAP_TABLE, 'VRF', 'MGMT_VRF_CONFIG'):
+            try:
+                tables[table] = self.configDB.get_table(table)
+            except Exception as e:
+                log.log_error(f"Failed to read {table} table: {str(e)}")
+                return
+
+        repairs = plan_snmp_vrf_repairs(tables)
+        if not repairs:
+            return
+        sy = self.load_yang_models()
+        if sy is None or not models_refuse_snmp_vrf_conflicts(sy):
+            return
+        for repair in repairs:
+            name = "|".join(repair.key) if isinstance(repair.key, tuple) else repair.key
+            try:
+                # The new row first, so a failed delete leaves the row twice rather than not at all.
+                if repair.new_key is not None:
+                    self.configDB.set_entry(repair.table, repair.new_key, repair.new_entry)
+                if repair.new_key != repair.key:
+                    self.configDB.set_entry(repair.table, repair.key, None)
+            except Exception as e:
+                log.log_error(f"Failed to update {repair.table}|{name}: {str(e)}")
+                continue
+            if repair.new_key is None:
+                # A trap's Community is a credential, so it stays out of the log.
+                fields = {f: v for f, v in tables[repair.table][repair.key].items() if f != 'Community'}
+                log.log_notice(f"Removed {repair.table}|{name} {fields}")
+            log.log_notice(repair.reason)
+
+    def migrate_banner_login_default(self):
+        """
+        Give an upgraded switch the default login banner a fresh install gets.
+
+        init_cfg seeds BANNER_MESSAGE|global login with "Debian GNU/Linux <N>"
+        and 'config save' writes it out, so after an upgrade the saved banner
+        names the old image's release. A login that is exactly that text, for
+        any N, is taken as the old image's default and gets this image's
+        init_cfg login; any other text was written by somebody and is kept.
+        """
+        login = self.configDB.get_entry("BANNER_MESSAGE", "global").get("login")
+        if login is None or not DEFAULT_BANNER_LOGIN.fullmatch(login):
+            return
+        default = self.read_config_file(INIT_CFG_FILE).get("BANNER_MESSAGE", {}).get("global", {}).get("login")
+        if default is None:
+            log.log_warning(f"No BANNER_MESSAGE|global login in {INIT_CFG_FILE}, keeping the login banner")
+            return
+        # An init_cfg with other text would put that text over a banner somebody may have chosen
+        if login == default or not DEFAULT_BANNER_LOGIN.fullmatch(default):
+            return
+        try:
+            self.configDB.mod_entry("BANNER_MESSAGE", "global", {"login": default})
+            log.log_notice(f"Set the default login banner from '{login}' to '{default}'")
+        except Exception as e:
+            log.log_error(f"Failed to set the default login banner to '{default}': {str(e)}")
+
+    def migrate_router_interface_vlan_conflicts(self):
+        """
+        Drop one side of each port or PortChannel that is both a VLAN member and
+        a router interface, which the models reject but older images could
+        save. find_router_interface_vlan_conflicts decides which side goes.
+
+        This covers what reached CONFIG_DB without the split in 'config reload':
+        a warm upgrade, which loads CONFIG_DB as it was, and any reload on a
+        branch that has no such split. The saved config file is left alone: it
+        still holds what was dropped until the next save.
+        """
+        tables = {}
+        for table in ('VLAN_MEMBER', 'INTERFACE', 'PORTCHANNEL_INTERFACE'):
+            try:
+                tables[table] = self.configDB.get_table(table)
+            except Exception as e:
+                log.log_error(f"Failed to read {table} table: {str(e)}")
+                return
+
+        for table, keys in find_router_interface_vlan_conflicts(tables).items():
+            for key in keys:
+                name = '|'.join(key) if isinstance(key, tuple) else key
+                try:
+                    self.configDB.set_entry(table, key, None)
+                    log.log_warning(f"Removed {table}|{name} {tables[table][key]}: its port was both a "
+                                    f"VLAN member and a router interface")
+                except Exception as e:
+                    log.log_error(f"Failed to remove {table}|{name}: {str(e)}")
+
+    def migrate_vlan_mtu_conflicts(self):
+        """
+        Lower each VLAN's mtu to its smallest member's where a member is below
+        it, as 'config reload' does for the saved file; this covers a warm
+        upgrade, which loads CONFIG_DB as it was. split_vlan_mtu_conflicts
+        decides the new value.
+        """
+        config = {}
+        for table in ('VLAN', 'VLAN_MEMBER', 'PORT', 'PORTCHANNEL'):
+            try:
+                config[table] = self.configDB.get_table(table)
+            except Exception as e:
+                log.log_error(f"Failed to read {table} table: {str(e)}")
+                return
+
+        kept, removed, reasons = split_vlan_mtu_conflicts(config)
+        for vlan in removed.get('VLAN', {}):
+            try:
+                self.configDB.mod_entry('VLAN', vlan, {'mtu': kept['VLAN'][vlan]['mtu']})
+            except Exception as e:
+                log.log_error(f"Failed to lower the mtu of VLAN|{vlan}: {str(e)}")
+        for reason in reasons:
+            log.log_warning(reason)
+
+    def migrate_orphaned_stp_rows(self):
+        """
+        Drop spanning-tree rows for interfaces that no longer exist. Breakout
+        and PortChannel deletion on older images left STP_PORT, STP_VLAN_PORT
+        and STP_MST_PORT rows behind, and the model now requires the interface
+        to exist, so one leftover row fails every validation on the switch.
+        """
+        try:
+            interfaces = set(self.configDB.get_table("PORT")) | set(self.configDB.get_table("PORTCHANNEL"))
+        except Exception as e:
+            log.log_error(f"Failed to read PORT or PORTCHANNEL: {str(e)}")
+            return
+        if not interfaces:
+            # A switch always has ports; an empty read is a broken database,
+            # not a reason to drop every spanning-tree row.
+            log.log_warning("No PORT or PORTCHANNEL rows; leaving the spanning-tree tables alone")
+            return
+
+        # STP_PORT|<ifname>, STP_VLAN_PORT|<vlan>|<ifname>, STP_MST_PORT|<instance>|<ifname>
+        for table, position in (("STP_PORT", None), ("STP_VLAN_PORT", 1), ("STP_MST_PORT", 1)):
+            try:
+                rows = self.configDB.get_table(table)
+            except Exception as e:
+                log.log_error(f"Failed to read {table} table: {str(e)}")
+                continue
+
+            for key in rows:
+                if position is None:
+                    ifname = key
+                elif isinstance(key, tuple) and len(key) > position:
+                    ifname = key[position]
+                else:
+                    continue
+                if ifname in interfaces:
+                    continue
+                name = '|'.join(key) if isinstance(key, tuple) else key
+                try:
+                    self.configDB.set_entry(table, key, None)
+                    log.log_warning(f"Removed {table}|{name}: {ifname} is neither a port nor a port channel")
+                except Exception as e:
+                    log.log_error(f"Failed to remove {table}|{name}: {str(e)}")
+
+    def migrate_evpn_nvo_kernel_mode(self):
+        """
+        Write kernel_mode per_vni on each EVPN NVO that nvos_needing_per_vni
+        names. An unset kernel_mode is svd, which the models refuse there, and
+        vxlanmgrd would hold back the maps. config reload pins the same NVOs in
+        the file before validating it (reconcile_config_file_with_yang_models).
+        Nothing is written while this image's models have no kernel_mode.
+        """
+        tables = {}
+        for table in ('VXLAN_EVPN_NVO', 'VXLAN_TUNNEL', 'VXLAN_TUNNEL_MAP', 'VNET'):
+            try:
+                tables[table] = self.configDB.get_table(table)
+            except Exception as e:
+                log.log_error(f"Failed to read {table} table: {str(e)}")
+                return
+
+        mapped = {key_parts(key)[0] for key in tables['VXLAN_TUNNEL_MAP']}
+        needing = nvos_needing_per_vni(tables['VXLAN_EVPN_NVO'], tables['VXLAN_TUNNEL'],
+                                       mapped, bool(tables['VNET']))
+        if not needing or not self.yang_models_have_nvo_kernel_mode():
+            return
+        for name, reason in needing:
+            try:
+                self.configDB.mod_entry('VXLAN_EVPN_NVO', name, {'kernel_mode': 'per_vni'})
+                log.log_notice(f"Set VXLAN_EVPN_NVO|{name} kernel_mode per_vni: {reason}")
+            except Exception as e:
+                log.log_error(f"Failed to set kernel_mode on VXLAN_EVPN_NVO|{name}: {str(e)}")
+
+    def load_yang_models(self):
+        """
+        Load this image's YANG models as a SonicYang, or None when they fail to
+        load. Loading them takes a while, so only call this when there is
+        something to write. The first call's result, None included, is kept
+        for the migrations after it.
+        """
+        if not self.yang_models_loaded:
+            self.yang_models_loaded = True
+            try:
+                import sonic_yang
+                sy = sonic_yang.SonicYang(YANG_DIR)
+                sy.loadYangModel()
+                self.yang_models = sy
+            except Exception as e:
+                log.log_error(f"Failed to load the YANG models: {str(e)}")
+        return self.yang_models
+
+    def yang_models_have_nvo_kernel_mode(self):
+        """Say whether this image's VXLAN_EVPN_NVO model has kernel_mode."""
+        sy = self.load_yang_models()
+        return sy is not None and yang_models_have_nvo_kernel_mode(sy)
+
+    def migrate_extra_system_ports(self):
+        """
+        Add the HWSKU's extra system ports (extra_system_ports.ini, e.g. the DNX
+        Eventor) to SYSTEM_PORT when the carried-over config does not have them.
+
+        sonic-cfggen merges those rows only when it generates SYSTEM_PORT from
+        minigraph or the factory config. A config_db.json saved by an image that
+        predates the file keeps its old table, and the SAI then fails
+        create_switch on a port that has no system port, which takes swss and
+        syncd down. Rows already present, by name or by system_port_id, are left
+        alone, so this is idempotent.
+        """
+        metadata = self.configDB.get_entry('DEVICE_METADATA', 'localhost')
+        if metadata.get('switch_type') != 'voq':
+            return
+        hostname = metadata.get('hostname')
+        if not hostname:
+            return
+
+        try:
+            sys_ports = self.configDB.get_table('SYSTEM_PORT')
+        except Exception as e:
+            log.log_error(f"Failed to read SYSTEM_PORT table: {str(e)}")
+            return
+        sys_ports = {'|'.join(key) if isinstance(key, tuple) else key: row
+                     for key, row in sys_ports.items()}
+
+        # Same selection as minigraph.py: on a VOQ chassis SYSTEM_PORT carries
+        # every linecard's rows, so take this host's ASIC and read its spelling
+        # and switch_id off a row already keyed to it.
+        local_prefix = hostname.lower() + '|'
+        if metadata.get('asic_name'):
+            local_prefix += metadata['asic_name'].lower() + '|'
+        local = sorted((key, row) for key, row in sys_ports.items()
+                       if key.count('|') == 2 and key.lower().startswith(local_prefix))
+        if not local:
+            log.log_info(f"No SYSTEM_PORT rows for {local_prefix!r}, not adding extra system ports")
+            return
+        local_key, local_row = local[0]
+        key_host, key_asic, _ = local_key.split('|')
+
+        asic = None
+        if self.namespace and self.namespace.startswith('asic'):
+            asic = self.namespace[len('asic'):]
+        try:
+            port_config_file = device_info.get_path_to_system_port_config_file(self.hwsku, asic)
+            if not port_config_file:
+                return
+            extra = get_extra_system_ports(self.hwsku, key_host, key_asic,
+                                           local_row.get('switch_id'), port_config_file)
+        except Exception as e:
+            log.log_error(f"Failed to read the extra system ports: {str(e)}")
+            return
+
+        # system_port_id is chassis-wide, so check it against every row.
+        used_ids = {str(row.get('system_port_id')) for row in sys_ports.values()}
+        # A row left under an earlier hostname is still this port: the SAI
+        # matches a system port to a local port by switch, core and core port.
+        used_locations = {self._system_port_location(row) for row in sys_ports.values()}
+        present = {}
+        for name, data in sorted(extra.items()):
+            if name in sys_ports:
+                present[name] = sys_ports[name]
+                continue
+            row = {field: str(value) for field, value in data.items()}
+            if self._system_port_location(row) in used_locations:
+                log.log_info(f"Not adding SYSTEM_PORT|{name}: its core port already has a system port")
+                continue
+            if row.get('system_port_id') in used_ids:
+                log.log_error(f"Not adding SYSTEM_PORT|{name}: system_port_id "
+                              f"{row['system_port_id']} is already in use")
+                continue
+            try:
+                self.configDB.set_entry('SYSTEM_PORT', tuple(name.split('|')), row)
+                used_ids.add(row.get('system_port_id'))
+                used_locations.add(self._system_port_location(row))
+                present[name] = row
+                log.log_notice(f"Added SYSTEM_PORT|{name} from the HWSKU's extra system ports")
+            except Exception as e:
+                log.log_error(f"Failed to add SYSTEM_PORT|{name}: {str(e)}")
+
+        self._add_system_ports_to_config_file(present)
+
+    @staticmethod
+    def _system_port_location(row):
+        return tuple(str(row.get(field)) for field in ('switch_id', 'core_index', 'core_port_index'))
+
+    def _add_system_ports_to_config_file(self, rows):
+        """
+        Mirror the extra system ports onto the saved /etc/sonic/config_db.json.
+
+        This migration runs on every boot and config reload. A row that exists
+        only in CONFIG_DB differs from the saved file each time, and nhcli
+        refuses to commit while the two differ.
+        """
+        if self.namespace or not rows or not os.path.exists(CONFIG_DB_FILE):
+            return
+        try:
+            with open(CONFIG_DB_FILE) as f:
+                file_cfg = json.load(f)
+        except Exception as e:
+            log.log_error("Failed to read {}: {}".format(CONFIG_DB_FILE, str(e)))
+            return
+        table = file_cfg.get('SYSTEM_PORT')
+        if not table:
+            return
+        locations = {self._system_port_location(row) for row in table.values()}
+        missing = {name: row for name, row in rows.items()
+                   if name not in table and self._system_port_location(row) not in locations}
+        if not missing:
+            return
+        table.update(missing)
+        try:
+            with open(CONFIG_DB_FILE, 'w') as f:
+                json.dump(file_cfg, f, indent=4)
+            log.log_notice("Added {} to {}".format(
+                ', '.join('SYSTEM_PORT|' + name for name in sorted(missing)), CONFIG_DB_FILE))
+        except Exception as e:
+            log.log_error("Failed to write {}: {}".format(CONFIG_DB_FILE, str(e)))
+
+    def migrate_system_port_ids(self):
+        """
+        Renumber SYSTEM_PORT ids to the numbering that sonic-cfggen and 'config
+        interface breakout' use when the ports come from platform.json: each
+        front-panel port owns a block of ids, so an id holds across breakout
+        modes. A config made with one id per port (by an older image or from a
+        minigraph) makes a breakout stop on an id clash.
+
+        Only on a VOQ switch whose SYSTEM_PORT holds no other switch's rows, since
+        ids are chassis-wide, and not on a warm start: the SAI keeps the ids it
+        was created with, and a changed list fails the warm start. Rows whose
+        port is not in PORT or the extra system ports (Cpu0) keep their ids.
+        Nothing is written if two rows would end up with the same id.
+        """
+        metadata = self.configDB.get_entry('DEVICE_METADATA', 'localhost')
+        if metadata.get('switch_type') != 'voq' or not metadata.get('hostname'):
+            return
+        sys_ports = self.configDB.get_table('SYSTEM_PORT')
+        local = (metadata['hostname'].lower(), metadata.get('asic_name', '').lower())
+        if not sys_ports or any(len(key) != 3 or key[0].lower() != local[0] or
+                                (local[1] and key[1].lower() != local[1]) for key in sys_ports):
+            return
+        if any(self.stateDB.get(self.stateDB.STATE_DB, 'WARM_RESTART_ENABLE_TABLE|' + name, 'enable') == 'true'
+               for name in ('system', 'swss')):
+            log.log_notice("Warm start, not renumbering SYSTEM_PORT")
+            return
+
+        asic = None
+        if self.namespace and self.namespace.startswith('asic'):
+            asic = self.namespace[len('asic'):]
+        key_host, key_asic, _ = next(iter(sys_ports))
+        switch_id = next(iter(sys_ports.values())).get('switch_id')
+        try:
+            platform_json = device_info.get_path_to_port_config_file(self.hwsku, asic)
+            if not platform_json or not platform_json.endswith('.json'):
+                return
+            # Imported here, as config/main.py does: an older sonic-config-engine lacks them, and a
+            # module-level import would stop every migration
+            from portconfig import get_platform_subports_per_port, get_system_ports_from_ports
+            target = get_system_ports_from_ports(self.configDB.get_table('PORT'), key_host, key_asic, switch_id,
+                                                 get_platform_subports_per_port(platform_json))
+            if target is None:
+                return
+            # extra_system_ports.ini sits next to hwsku.json, as sonic-cfggen reads it
+            hwsku_json = get_hwsku_file_name(self.hwsku, device_info.get_platform())
+            if hwsku_json:
+                for name, row in get_extra_system_ports(self.hwsku, key_host, key_asic, switch_id,
+                                                        hwsku_json).items():
+                    target.setdefault(name, row)
+        except Exception as e:
+            log.log_error(f"Not renumbering SYSTEM_PORT: {str(e)}")
+            return
+
+        target_ids = {name.split('|')[-1]: str(row['system_port_id']) for name, row in target.items()}
+        ids = {key: target_ids.get(key[2], str(row.get('system_port_id'))) for key, row in sys_ports.items()}
+        holders = {}
+        for key, port_id in sorted(ids.items()):
+            holders.setdefault(port_id, []).append(key[2])
+        clashes = {port_id: names for port_id, names in holders.items() if len(names) > 1}
+        if clashes:
+            log.log_error(f"Not renumbering SYSTEM_PORT: the platform.json numbering would give these system "
+                          f"ports one id: {clashes}")
+            return
+        changed = sorted(key for key, port_id in ids.items() if port_id != str(sys_ports[key].get('system_port_id')))
+        renumbered = 0
+        for key in changed:
+            try:
+                self.configDB.mod_entry('SYSTEM_PORT', key, {'system_port_id': ids[key]})
+                renumbered += 1
+            except Exception as e:
+                log.log_error(f"Failed to renumber SYSTEM_PORT|{'|'.join(key)}: {str(e)}")
+        if renumbered:
+            log.log_notice(f"Renumbered {renumbered} SYSTEM_PORT ids to the platform.json numbering")
+
+    def migrate_route_performance_knobs(self):
+        """
+        Move the route performance knobs out of DEVICE_METADATA|localhost.
+
+        The four DEVICE_METADATA leaves were removed in the
+        sonic-device_metadata 2026-06-02 revision and replaced by the
+        SYSTEM_DEFAULTS entries swss_zmq and async_rec. swss_zmq covers both
+        the northbound and the southbound path, so the two ZMQ knobs collapse
+        into one that stays enabled only if every knob present was true. A
+        202511 source carries only the northbound knob, since southbound ZMQ
+        does not exist there, and its value then stands on its own.
+
+        async_rec comes from async_swss_rec alone. route_state_async_publish
+        was removed alongside it but nothing ever read it from CONFIG_DB, since
+        orchagent derives gRouteStateAsyncPublish from -A, so folding it in
+        could only switch off a recorder somebody had on.
+
+        The two groups do not share a value vocabulary: the ZMQ leaves are YANG
+        booleans and async_swss_rec is an enabled/disabled enumeration.
+
+        On a cold upgrade boot 'config reload' has already stripped the fields
+        from the config file, so the old values come from the quarantine file.
+        On a warm boot no reload runs and they are still in CONFIG_DB.
+
+        That same reload loads this image's init_cfg before the config file,
+        and init_cfg seeds both SYSTEM_DEFAULTS entries, so an entry is always
+        present in CONFIG_DB by the time this runs and cannot be used to tell
+        an image default from somebody's choice. The saved config file can:
+        an entry there was written by an operator running 'config save', so it
+        is left alone, and anything else is replaced.
+
+        This handler is terminal and re-runs every boot, so the replacement
+        keeps reapplying until the value is saved, which is how SONiC expects
+        a migration to behave. Comparing against init_cfg instead would make
+        an operator value that happens to equal the image default impossible
+        to keep.
+        """
+        zmq_fields = ('orch_northbond_route_zmq_enabled', 'orch_southbound_zmq_enabled')
+        async_rec_fields = ('async_swss_rec',)
+        # Removed with the rest, collected only so it is cleared out of
+        # DEVICE_METADATA. It feeds no SYSTEM_DEFAULTS entry.
+        unread_fields = ('route_state_async_publish',)
+
+        metadata = self.configDB.get_entry('DEVICE_METADATA', 'localhost')
+        quarantined = self.quarantine_config().get('DEVICE_METADATA', {}).get('localhost', {})
+
+        old_values = {}
+        for field in zmq_fields + async_rec_fields + unread_fields:
+            if field in metadata:
+                old_values[field] = metadata[field]
+            elif field in quarantined:
+                old_values[field] = quarantined[field]
+        if not old_values:
+            return
+
+        chosen = self.saved_config().get('SYSTEM_DEFAULTS', {})
+        if not isinstance(chosen, dict):
+            chosen = {}
+        migrated = {}
+
+        for name, fields in (('swss_zmq', zmq_fields), ('async_rec', async_rec_fields)):
+            values = [old_values[f] for f in fields if f in old_values]
+            if not values:
+                continue
+            if name in chosen:
+                log.log_notice('SYSTEM_DEFAULTS|{} is set in the saved config, '
+                               'not overriding'.format(name))
+                continue
+            current = self.configDB.get_entry('SYSTEM_DEFAULTS', name)
+            # AND over the knobs actually present, and off is the safer
+            # collapse. An absent knob is not taken as its model default: on
+            # 202511 southbound ZMQ does not exist at all, so defaulting it to
+            # false there would switch off a northbound path that was on.
+            # 'true' for the boolean leaves, 'enabled' for the enum one.
+            status = ('enabled'
+                      if all(str(v).lower() in ('true', 'enabled') for v in values)
+                      else 'disabled')
+            if current == {'status': status}:
+                continue
+            self.configDB.set_entry('SYSTEM_DEFAULTS', name, {'status': status})
+            migrated[name] = status
+
+        removed = [f for f in old_values if f in metadata]
+        if removed:
+            for field in removed:
+                del metadata[field]
+            self.configDB.set_entry('DEVICE_METADATA', 'localhost', metadata)
+
+        # This handler is terminal and runs every boot, so stay quiet unless
+        # something actually changed.
+        if migrated or removed:
+            # Reported separately: not every field collected has a
+            # SYSTEM_DEFAULTS destination, route_state_async_publish least of all.
+            log.log_notice(
+                'Route performance knobs: cleared {} from DEVICE_METADATA, set {}'.format(
+                    ', '.join(sorted(removed)) or 'nothing',
+                    ', '.join('SYSTEM_DEFAULTS|{}={}'.format(k, v)
+                              for k, v in sorted(migrated.items())) or 'nothing'))
+
+    def _drop_bgp_peer_type_from_config_file(self, table, file_key):
+        """
+        Mirror a peer_type drop onto the saved /etc/sonic/config_db.json.
+
+        A plain 'config reload' YANG-validates that file (config_file_yang_validation()
+        in config/main.py) before db_migrator ever runs, so a row this migration
+        hasn't also fixed on disk aborts the reload on the new asn/peer_type
+        mutual-exclusivity constraint every time -- fixing CONFIG_DB alone
+        doesn't help, since the very next reload reads the file again.
+        """
+        if not os.path.exists(CONFIG_DB_FILE):
+            return
+        try:
+            with open(CONFIG_DB_FILE) as f:
+                file_cfg = json.load(f)
+        except Exception as e:
+            log.log_error("Failed to read {}: {}".format(CONFIG_DB_FILE, str(e)))
+            return
+        row = file_cfg.get(table, {}).get(file_key)
+        if row and 'peer_type' in row and 'asn' in row:
+            del row['peer_type']
+            try:
+                with open(CONFIG_DB_FILE, 'w') as f:
+                    json.dump(file_cfg, f, indent=4)
+            except Exception as e:
+                log.log_error("Failed to write {}: {}".format(CONFIG_DB_FILE, str(e)))
+
+    def migrate_bgp_neighbor_peer_type_asn_conflict(self):
+        """
+        asn and peer_type on a BGP_NEIGHBOR/BGP_PEER_GROUP row are mutually
+        exclusive -- both feed FRR's single-valued 'neighbor remote-as'
+        command. A row carrying both is left over from before that
+        constraint existed and won't validate going forward, so one of the
+        two has to go. asn is kept because it is the value an operator
+        typed explicitly; peer_type ('internal'/'external') is a looser,
+        dynamic-AS declaration.
+
+        This is not guaranteed to preserve the live session's remote-as:
+        frrcfgd's incremental path prefers asn, but the bgpd.conf template
+        (rendered on every bgp container start) prefers peer_type, so which
+        one was actually driving a given session depends on the box's
+        history. See the per-row warning below.
+        """
+        for table in ('BGP_NEIGHBOR', 'BGP_PEER_GROUP'):
+            for key, fields in self.configDB.get_table(table).items():
+                if not isinstance(key, tuple) or len(key) != 2:
+                    continue
+                if 'asn' in fields and 'peer_type' in fields:
+                    log.log_warning(
+                        "{}|{}: dropped peer_type '{}', kept asn '{}' -- verify "
+                        "this neighbor's remote-as after this boot.".format(
+                            table, '|'.join(key), fields['peer_type'], fields['asn']))
+                    updated = fields.copy()
+                    del updated['peer_type']
+                    self.configDB.set_entry(table, key, updated)
+                    self._drop_bgp_peer_type_from_config_file(table, '|'.join(key))
+
+    def migrate_sub_interface_ipv6_use_link_local_only(self):
+        """
+        Move ipv6_use_link_local_only of a VLAN sub-interface to VLAN_SUB_INTERFACE.
+
+        Older CLIs wrote it to INTERFACE|<subintf> or PORTCHANNEL_INTERFACE|<subintf>.
+        A row keyed by the sub-interface in any of these tables configures it, even
+        one without fields, so a leftover old row would bring a deleted
+        sub-interface back.
+
+        The field is removed from the old row and goes to VLAN_SUB_INTERFACE:
+        - the sub-interface's row there already sets it: that value is kept;
+        - the row exists: the field is added to it;
+        - there is no row, but the old row holds other fields or the
+          sub-interface has address rows in VLAN_SUB_INTERFACE or the old row's
+          table, so it is configured: the row is created with the old row's
+          fields that VLAN_SUB_INTERFACE models;
+        - otherwise the old row held only the field and is all that is left of
+          a deleted sub-interface: no row is created, as it would configure it
+          again.
+        A value other than enable or disable is dropped, as the model refuses
+        it, but a configured sub-interface still gets its row. Nothing is
+        written while this image's VLAN_SUB_INTERFACE model has no such field.
+
+        The old row is deleted only when the field was all it held and its table
+        has no address rows for the sub-interface; otherwise it stays without the
+        field. IP address rows are not touched.
+
+        Deleting a sub-interface's row tears down its netdev, so this is meant
+        to run before swss starts: at boot, and on config reload, which stops
+        swss first. Under config reload -n a deleted old row takes the netdev
+        down until swss restarts.
+        """
+        field = 'ipv6_use_link_local_only'
+        sub_intf_table = 'VLAN_SUB_INTERFACE'
+        old_tables = ('INTERFACE', 'PORTCHANNEL_INTERFACE')
+        modelled = {field, 'admin_status', 'vrf_name', 'vnet_name', 'loopback_action', 'vlan'}
+        tables = {}
+        for table in (sub_intf_table,) + old_tables:
+            try:
+                tables[table] = self.configDB.get_table(table)
+            except Exception as e:
+                log.log_error(f"Failed to read {table} table: {str(e)}")
+                return
+        if not any(not isinstance(key, tuple) and '.' in key and field in entry
+                   for table in old_tables for key, entry in tables[table].items()):
+            return
+        if not self.yang_models_have_sub_interface_link_local():
+            return
+
+        sub_intfs = tables[sub_intf_table]
+        addressed = {key[0] for key in sub_intfs if isinstance(key, tuple)}
+        for table in old_tables:
+            rows = tables[table]
+            table_addressed = {key[0] for key in rows if isinstance(key, tuple)}
+            for key, entry in rows.items():
+                if isinstance(key, tuple) or '.' not in key or field not in entry:
+                    continue
+                value = entry[field]
+                rest = {f: v for f, v in entry.items() if f != field}
+                try:
+                    valid = value in ('enable', 'disable')
+                    if not valid:
+                        log.log_warning("{}|{}: dropped {} '{}', not enable or disable".format(
+                            table, key, field, value))
+                    # A row without fields still configures the sub-interface, as does an old row with others
+                    sub_intf = sub_intfs.get(key)
+                    if sub_intf is None and (rest or key in addressed or key in table_addressed):
+                        row = {f: v for f, v in entry.items() if f in modelled and (valid or f != field)}
+                        self.configDB.set_entry(sub_intf_table, key, row)
+                        sub_intfs[key] = row
+                        log.log_notice("Created {}|{} {} from {}|{}".format(sub_intf_table, key, row, table, key))
+                    elif not valid:
+                        pass
+                    elif sub_intf is None:
+                        log.log_warning("{}|{}: dropped {} '{}', the sub-interface is not configured".format(
+                            table, key, field, value))
+                    elif field in sub_intf:
+                        log.log_notice("{}|{}: dropped {} '{}', {}|{} sets it to '{}'".format(
+                            table, key, field, value, sub_intf_table, key, sub_intf[field]))
+                    else:
+                        self.configDB.mod_entry(sub_intf_table, key, {field: value})
+                        sub_intf[field] = value
+                        log.log_notice("Moved {} '{}' from {}|{} to {}|{}".format(
+                            field, value, table, key, sub_intf_table, key))
+                    self.configDB.set_entry(table, key, rest if rest or key in table_addressed else None)
+                except Exception as e:
+                    log.log_error("Failed to migrate {} of {}|{}: {}".format(field, table, key, str(e)))
+
+    def yang_models_have_sub_interface_link_local(self):
+        """Say whether this image's VLAN_SUB_INTERFACE model has ipv6_use_link_local_only."""
+        sy = self.load_yang_models()
+        try:
+            model = sy.confDbYangMap.get('VLAN_SUB_INTERFACE') if sy is not None else None
+            return model is not None and any(
+                leaf.keyword() == 'leaf' and leaf.name() == 'ipv6_use_link_local_only'
+                for entry in model['container'].children() for leaf in entry.children())
+        except Exception as e:
+            log.log_error(f"Failed to read the VLAN_SUB_INTERFACE model: {str(e)}")
+            return False
+
+>>>>>>> faa04c53 (NOS-24075: [db_migrator] give upgraded switches the init_cfg default login banner (#1443))
     def version_unknown(self):
         """
         version_unknown tracks all SONiC versions that doesn't have a version
@@ -1435,8 +2390,50 @@ class DBMigrator():
     def version_202605_01(self):
         """
         Version 202605_01
+<<<<<<< HEAD
         """
         log.log_info('Handling version_202605_01')
+=======
+
+        Terminal handler, so this runs on every boot and
+        migrate_route_performance_knobs, migrate_bgp_neighbor_peer_type_asn_conflict,
+        migrate_remove_switchport_mode, migrate_router_interface_vlan_conflicts,
+        migrate_vlan_mtu_conflicts, migrate_orphaned_stp_rows, migrate_evpn_nvo_kernel_mode,
+        migrate_extra_system_ports, migrate_system_port_ids, migrate_switch_trimming_fixed_size,
+        migrate_pfc_asym_unsupported, migrate_empty_bgp_auth_password,
+        migrate_malformed_prefix_masklength_range,
+        migrate_sub_interface_ipv6_use_link_local_only,
+        migrate_dangling_interface_references,
+        migrate_logger_require_manual_refresh, migrate_snmp_vrf_conflicts,
+        migrate_headroom_type_outside_dynamic_model and
+        migrate_banner_login_default have to stay idempotent.
+
+        No version bump, because there is nothing to gain from one. The stamp
+        only reaches disk through 'config save', so a bumped chain would keep
+        re-running until saved exactly as this does, and leaving it alone keeps
+        master and 202605 on the same stamp.
+        """
+        log.log_info('Handling version_202605_01')
+        self.migrate_route_performance_knobs()
+        self.migrate_bgp_neighbor_peer_type_asn_conflict()
+        self.migrate_remove_switchport_mode()
+        self.migrate_router_interface_vlan_conflicts()
+        self.migrate_vlan_mtu_conflicts()
+        self.migrate_orphaned_stp_rows()
+        self.migrate_evpn_nvo_kernel_mode()
+        self.migrate_extra_system_ports()
+        self.migrate_system_port_ids()
+        self.migrate_switch_trimming_fixed_size()
+        self.migrate_pfc_asym_unsupported()
+        self.migrate_empty_bgp_auth_password()
+        self.migrate_malformed_prefix_masklength_range()
+        self.migrate_sub_interface_ipv6_use_link_local_only()
+        self.migrate_dangling_interface_references()
+        self.migrate_logger_require_manual_refresh()
+        self.migrate_snmp_vrf_conflicts()
+        self.migrate_headroom_type_outside_dynamic_model()
+        self.migrate_banner_login_default()
+>>>>>>> faa04c53 (NOS-24075: [db_migrator] give upgraded switches the init_cfg default login banner (#1443))
         return None
 
     def get_version(self):

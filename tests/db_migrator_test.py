@@ -1172,3 +1172,2763 @@ class TestIPinIPTunnelEcnModeMigrator(object):
         expected_state_db = SonicV2Connector(host='127.0.0.1')
         expected_state_db.connect(expected_state_db.STATE_DB)
         self.compare_keys(expected_state_db, dbmgtr.stateDB, 'STATE_DB')
+<<<<<<< HEAD
+=======
+
+
+class TestRoutePerformanceKnobsMigrator(object):
+    """
+    The four DEVICE_METADATA route performance knobs were removed in the
+    sonic-device_metadata 2026-06-02 revision and replaced by the
+    SYSTEM_DEFAULTS entries swss_zmq and async_rec.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        cls.saved_version_info = device_info.get_sonic_version_info
+        device_info.get_sonic_version_info = get_sonic_version_info_broadcom
+
+    @classmethod
+    def teardown_class(cls):
+        device_info.get_sonic_version_info = cls.saved_version_info
+        dbconnector.dedicated_dbs.clear()
+
+    def setup_method(self):
+        self.patchers = []
+
+    def teardown_method(self):
+        # Stop only the patches this test started, rather than every patch
+        # active in the process.
+        while self.patchers:
+            self.patchers.pop().stop()
+
+    def compare_tables(self, dbmgtr, expected_fixture):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', expected_fixture)
+        expected_db = Db()
+        for table in ('DEVICE_METADATA', 'SYSTEM_DEFAULTS'):
+            diff = DeepDiff(dbmgtr.configDB.get_table(table),
+                            expected_db.cfgdb.get_table(table),
+                            ignore_order=True)
+            assert not diff, "{} mismatch: {}".format(table, diff)
+
+    def patch(self, target, attribute, value):
+        patcher = mock.patch.object(target, attribute, value)
+        patcher.start()
+        self.patchers.append(patcher)
+
+    def migrator(self, input_fixture, quarantine=None, tmp_path=None,
+                 saved_config=None):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', input_fixture)
+        import db_migrator
+        if quarantine is not None or saved_config is not None:
+            config_db_file = os.path.join(str(tmp_path), 'config_db.json')
+            if saved_config is not None:
+                with open(config_db_file, 'w') as f:
+                    json.dump(saved_config, f)
+            if quarantine is not None:
+                with open(config_db_file + db_migrator.CONFIG_DB_QUARANTINE_SUFFIX, 'w') as f:
+                    json.dump(quarantine, f)
+            self.patch(db_migrator, 'CONFIG_DB_FILE', config_db_file)
+        return db_migrator.DBMigrator(None)
+
+    def test_knobs_enabled_move_to_system_defaults(self):
+        dbmgtr = self.migrator('route_perf_knobs_input')
+        dbmgtr.migrate_route_performance_knobs()
+        self.compare_tables(dbmgtr, 'route_perf_knobs_expected')
+
+    def test_disabled_knob_collapses_to_disabled(self):
+        dbmgtr = self.migrator('route_perf_knobs_disabled_input')
+        dbmgtr.migrate_route_performance_knobs()
+        self.compare_tables(dbmgtr, 'route_perf_knobs_disabled_expected')
+
+    def test_entry_in_the_saved_config_wins(self, tmp_path):
+        saved = {'SYSTEM_DEFAULTS': {'swss_zmq': {'status': 'enabled'}}}
+        dbmgtr = self.migrator('route_perf_knobs_operator_set_input',
+                               saved_config=saved, tmp_path=tmp_path)
+        dbmgtr.migrate_route_performance_knobs()
+        self.compare_tables(dbmgtr, 'route_perf_knobs_operator_set_expected')
+
+    def test_value_read_from_quarantine_file(self, tmp_path):
+        # Cold upgrade boot: 'config reload' already stripped the field from
+        # CONFIG_DB, so the old value only exists in the quarantine file.
+        quarantine = {
+            'DEVICE_METADATA': {
+                'localhost': {'orch_northbond_route_zmq_enabled': 'false'}
+            }
+        }
+        dbmgtr = self.migrator('route_perf_knobs_quarantine_input',
+                               quarantine=quarantine, tmp_path=tmp_path)
+        dbmgtr.migrate_route_performance_knobs()
+        self.compare_tables(dbmgtr, 'route_perf_knobs_quarantine_expected')
+
+    def test_image_default_in_configdb_does_not_block_the_migration(self, tmp_path):
+        # config reload loads init_cfg before the config file, so an entry is
+        # always in CONFIG_DB by the time this runs. Absent from the saved
+        # config, it is only the image default and must not win.
+        dbmgtr = self.migrator('route_perf_knobs_operator_set_input',
+                               saved_config={}, tmp_path=tmp_path)
+        dbmgtr.migrate_route_performance_knobs()
+        assert dbmgtr.configDB.get_entry('SYSTEM_DEFAULTS', 'swss_zmq') == \
+            {'status': 'disabled'}
+        assert 'orch_northbond_route_zmq_enabled' not in \
+            dbmgtr.configDB.get_entry('DEVICE_METADATA', 'localhost')
+
+    def test_saved_value_equal_to_the_image_default_still_wins(self, tmp_path):
+        # The case that decides this cannot be judged from CONFIG_DB: somebody
+        # chose the value the image also defaults to. Saved, so it stands, and
+        # the every-boot re-run must not keep reverting it.
+        saved = {'SYSTEM_DEFAULTS': {'swss_zmq': {'status': 'enabled'}}}
+        quarantine = {
+            'DEVICE_METADATA': {
+                'localhost': {'orch_northbond_route_zmq_enabled': 'false'}
+            }
+        }
+        # CONFIG_DB carries the saved value, as it would after a reload.
+        dbmgtr = self.migrator('route_perf_knobs_operator_set_input',
+                               quarantine=quarantine, saved_config=saved,
+                               tmp_path=tmp_path)
+        dbmgtr.migrate_route_performance_knobs()
+        dbmgtr.migrate_route_performance_knobs()
+        assert dbmgtr.configDB.get_entry('SYSTEM_DEFAULTS', 'swss_zmq') == \
+            {'status': 'enabled'}
+
+    def test_northbound_only_source_migrates_on_its_own(self, tmp_path):
+        # 202511 has no southbound ZMQ at all, so a config carried from there
+        # has only the northbound knob and its value stands alone.
+        quarantine = {
+            'DEVICE_METADATA': {
+                'localhost': {'orch_northbond_route_zmq_enabled': 'true'}
+            }
+        }
+        dbmgtr = self.migrator('route_perf_knobs_quarantine_input',
+                               quarantine=quarantine, tmp_path=tmp_path)
+        dbmgtr.migrate_route_performance_knobs()
+        assert dbmgtr.configDB.get_entry('SYSTEM_DEFAULTS', 'swss_zmq') == \
+            {'status': 'enabled'}
+        assert dbmgtr.configDB.get_entry('SYSTEM_DEFAULTS', 'async_rec') == {}
+
+    def test_async_rec_read_from_quarantine_file(self, tmp_path):
+        # The async fields take the same quarantine path as the ZMQ ones, and
+        # carry an enabled/disabled enum rather than a boolean.
+        quarantine = {
+            'DEVICE_METADATA': {
+                'localhost': {'async_swss_rec': 'enabled',
+                              'route_state_async_publish': 'enabled'}
+            }
+        }
+        dbmgtr = self.migrator('route_perf_knobs_quarantine_input',
+                               quarantine=quarantine, tmp_path=tmp_path)
+        dbmgtr.migrate_route_performance_knobs()
+        assert dbmgtr.configDB.get_entry('SYSTEM_DEFAULTS', 'async_rec') == \
+            {'status': 'enabled'}
+        assert dbmgtr.configDB.get_entry('SYSTEM_DEFAULTS', 'swss_zmq') == {}
+
+    def test_route_state_async_publish_does_not_feed_async_rec(self, tmp_path):
+        # Nothing ever read route_state_async_publish out of CONFIG_DB, so it
+        # must not be able to switch off a recorder somebody had on.
+        quarantine = {
+            'DEVICE_METADATA': {
+                'localhost': {'async_swss_rec': 'enabled',
+                              'route_state_async_publish': 'disabled'}
+            }
+        }
+        dbmgtr = self.migrator('route_perf_knobs_quarantine_input',
+                               quarantine=quarantine, tmp_path=tmp_path)
+        dbmgtr.migrate_route_performance_knobs()
+        assert dbmgtr.configDB.get_entry('SYSTEM_DEFAULTS', 'async_rec') == \
+            {'status': 'enabled'}
+
+    def test_no_knobs_present_is_a_noop(self):
+        dbmgtr = self.migrator('route_perf_knobs_quarantine_input')
+        dbmgtr.migrate_route_performance_knobs()
+        assert dbmgtr.configDB.get_table('SYSTEM_DEFAULTS') == {}
+
+    def test_version_202605_01_runs_the_migration(self):
+        # A DUT upgrading from 202605 enters the chain already stamped
+        # version_202605_01, so the migration has to hang off that handler
+        # rather than an earlier one. The stamp does not advance.
+        dbmgtr = self.migrator('route_perf_knobs_input')
+        assert dbmgtr.get_version() == 'version_202605_01'
+        with mock.patch.object(type(dbmgtr), 'common_migration_ops'):
+            dbmgtr.migrate()
+        assert dbmgtr.get_version() == 'version_202605_01'
+        assert dbmgtr.configDB.get_entry('SYSTEM_DEFAULTS', 'swss_zmq') == {'status': 'enabled'}
+        assert 'orch_northbond_route_zmq_enabled' not in \
+            dbmgtr.configDB.get_entry('DEVICE_METADATA', 'localhost')
+
+    def test_version_202511_01_walks_into_the_migration(self):
+        # A DUT upgrading from 202511 enters the chain earlier and reaches the
+        # same handler, so one hook covers both populations.
+        dbmgtr = self.migrator('route_perf_knobs_input')
+        dbmgtr.set_version('version_202511_01')
+        with mock.patch.object(type(dbmgtr), 'common_migration_ops'):
+            dbmgtr.migrate()
+        assert dbmgtr.get_version() == 'version_202605_01'
+        assert dbmgtr.configDB.get_entry('SYSTEM_DEFAULTS', 'swss_zmq') == {'status': 'enabled'}
+
+    def test_migration_is_idempotent_across_boots(self):
+        # version_202605_01 is terminal, so db_migrator re-runs it on every
+        # boot. A second pass must not change what the first produced.
+        dbmgtr = self.migrator('route_perf_knobs_input')
+        with mock.patch.object(type(dbmgtr), 'common_migration_ops'):
+            dbmgtr.migrate()
+            dbmgtr.migrate()
+        assert dbmgtr.get_version() == 'version_202605_01'
+        self.compare_tables(dbmgtr, 'route_perf_knobs_expected')
+
+
+class TestBgpNeighborPeerTypeAsnConflictMigrator(object):
+    """
+    asn and peer_type became mutually exclusive on BGP_NEIGHBOR and
+    BGP_PEER_GROUP rows. A row carrying both, left over from before that
+    constraint existed, has peer_type dropped so it validates going forward.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        cls.saved_version_info = device_info.get_sonic_version_info
+        device_info.get_sonic_version_info = get_sonic_version_info_broadcom
+
+    @classmethod
+    def teardown_class(cls):
+        device_info.get_sonic_version_info = cls.saved_version_info
+        dbconnector.dedicated_dbs.clear()
+
+    def setup_method(self):
+        self.patchers = []
+
+    def teardown_method(self):
+        while self.patchers:
+            self.patchers.pop().stop()
+
+    def compare_tables(self, dbmgtr, expected_fixture):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', expected_fixture)
+        expected_db = Db()
+        for table in ('BGP_NEIGHBOR', 'BGP_PEER_GROUP'):
+            diff = DeepDiff(dbmgtr.configDB.get_table(table),
+                            expected_db.cfgdb.get_table(table),
+                            ignore_order=True)
+            assert not diff, "{} mismatch: {}".format(table, diff)
+
+    def patch(self, target, attribute, value):
+        patcher = mock.patch.object(target, attribute, value)
+        patcher.start()
+        self.patchers.append(patcher)
+
+    def migrator(self, input_fixture, tmp_path=None, saved_config=None):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', input_fixture)
+        import db_migrator
+        if saved_config is not None:
+            config_db_file = os.path.join(str(tmp_path), 'config_db.json')
+            with open(config_db_file, 'w') as f:
+                json.dump(saved_config, f)
+            self.patch(db_migrator, 'CONFIG_DB_FILE', config_db_file)
+        return db_migrator.DBMigrator(None)
+
+    def test_both_set_drops_peer_type_on_neighbor_and_peer_group(self):
+        dbmgtr = self.migrator('bgp_neighbor_peer_type_asn_conflict_input')
+        dbmgtr.migrate_bgp_neighbor_peer_type_asn_conflict()
+        self.compare_tables(dbmgtr, 'bgp_neighbor_peer_type_asn_conflict_expected')
+
+    def test_asn_only_is_a_noop(self):
+        dbmgtr = self.migrator('bgp_neighbor_peer_type_asn_conflict_input')
+        dbmgtr.migrate_bgp_neighbor_peer_type_asn_conflict()
+        assert dbmgtr.configDB.get_entry('BGP_NEIGHBOR', ('default', '192.0.2.2')) == \
+            {'asn': '65002'}
+
+    def test_peer_type_only_is_a_noop(self):
+        dbmgtr = self.migrator('bgp_neighbor_peer_type_asn_conflict_input')
+        dbmgtr.migrate_bgp_neighbor_peer_type_asn_conflict()
+        assert dbmgtr.configDB.get_entry('BGP_NEIGHBOR', ('default', '192.0.2.3')) == \
+            {'peer_type': 'internal'}
+
+    def test_single_key_template_row_is_skipped(self):
+        # BGP_NEIGHBOR_TEMPLATE_LIST rows are keyed on neighbor alone (a
+        # single-part key) and never carry peer_type in the first place;
+        # the tuple-length check must not touch them regardless.
+        dbmgtr = self.migrator('bgp_neighbor_peer_type_asn_conflict_input')
+        dbmgtr.migrate_bgp_neighbor_peer_type_asn_conflict()
+        assert dbmgtr.configDB.get_entry('BGP_NEIGHBOR', '10.0.0.1') == {'asn': '65200'}
+
+    def test_migration_is_idempotent(self):
+        dbmgtr = self.migrator('bgp_neighbor_peer_type_asn_conflict_input')
+        dbmgtr.migrate_bgp_neighbor_peer_type_asn_conflict()
+        dbmgtr.migrate_bgp_neighbor_peer_type_asn_conflict()
+        self.compare_tables(dbmgtr, 'bgp_neighbor_peer_type_asn_conflict_expected')
+
+    def test_saved_config_file_is_also_repaired(self, tmp_path):
+        # A plain 'config reload' YANG-validates the saved config_db.json
+        # before db_migrator ever runs, so a both-set row left there aborts
+        # every such reload unless the file itself is fixed too.
+        saved = {
+            'BGP_NEIGHBOR': {
+                'default|192.0.2.1': {'asn': '65001', 'peer_type': 'external'}
+            }
+        }
+        dbmgtr = self.migrator('bgp_neighbor_peer_type_asn_conflict_input',
+                               saved_config=saved, tmp_path=tmp_path)
+        dbmgtr.migrate_bgp_neighbor_peer_type_asn_conflict()
+        import db_migrator
+        with open(db_migrator.CONFIG_DB_FILE) as f:
+            file_cfg = json.load(f)
+        assert file_cfg['BGP_NEIGHBOR']['default|192.0.2.1'] == {'asn': '65001'}
+
+    def test_version_202605_01_runs_the_migration(self):
+        dbmgtr = self.migrator('bgp_neighbor_peer_type_asn_conflict_input')
+        assert dbmgtr.get_version() == 'version_202605_01'
+        with mock.patch.object(type(dbmgtr), 'common_migration_ops'):
+            dbmgtr.migrate()
+        assert dbmgtr.get_version() == 'version_202605_01'
+        self.compare_tables(dbmgtr, 'bgp_neighbor_peer_type_asn_conflict_expected')
+
+
+class TestRouterInterfaceVlanConflictMigrator(object):
+    """
+    A port left both a VLAN member and a router interface loses one side.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    def migrator(self):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', 'dns_nameserver_expected')
+        import db_migrator
+        return db_migrator.DBMigrator(None)
+
+    def test_membership_of_an_addressed_router_interface_is_removed(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("PORTCHANNEL_INTERFACE", ("PortChannel0001", "10.0.0.1/31"), {"NULL": "NULL"})
+        dbmgtr.configDB.set_entry("VLAN_MEMBER", ("Vlan1000", "PortChannel0001"), {"tagging_mode": "tagged"})
+
+        dbmgtr.migrate_router_interface_vlan_conflicts()
+
+        assert dbmgtr.configDB.get_entry("VLAN_MEMBER", ("Vlan1000", "PortChannel0001")) == {}
+        assert ("PortChannel0001", "10.0.0.1/31") in dbmgtr.configDB.get_keys("PORTCHANNEL_INTERFACE")
+
+    def test_bare_router_interface_row_of_a_vlan_member_is_removed(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("INTERFACE", "Ethernet4", {"mpls": "enable"})
+        dbmgtr.configDB.set_entry("VLAN_MEMBER", ("Vlan1000", "Ethernet4"), {"tagging_mode": "untagged"})
+
+        dbmgtr.migrate_router_interface_vlan_conflicts()
+
+        assert dbmgtr.configDB.get_entry("INTERFACE", "Ethernet4") == {}
+        assert dbmgtr.configDB.get_entry("VLAN_MEMBER", ("Vlan1000", "Ethernet4")) == {"tagging_mode": "untagged"}
+
+    def test_config_without_a_conflict_is_left_alone(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("INTERFACE", "Ethernet0", {"mpls": "enable"})
+        dbmgtr.configDB.set_entry("VLAN_MEMBER", ("Vlan1000", "Ethernet4"), {"tagging_mode": "untagged"})
+        before = {table: dbmgtr.configDB.get_table(table)
+                  for table in ("INTERFACE", "PORTCHANNEL_INTERFACE", "VLAN_MEMBER")}
+
+        dbmgtr.migrate_router_interface_vlan_conflicts()
+
+        assert {table: dbmgtr.configDB.get_table(table) for table in before} == before
+
+    def test_wired_into_version_202605_01(self):
+        dbmgtr = self.migrator()
+        import db_migrator
+
+        with mock.patch.object(db_migrator.DBMigrator, 'migrate_router_interface_vlan_conflicts') as mock_migrate:
+            assert dbmgtr.version_202511_01() == 'version_202605_01'
+            mock_migrate.assert_not_called()
+            with mock.patch.object(db_migrator.DBMigrator, 'migrate_route_performance_knobs'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_bgp_neighbor_peer_type_asn_conflict'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_dangling_interface_references'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_remove_switchport_mode'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_vlan_mtu_conflicts'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_orphaned_stp_rows'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_evpn_nvo_kernel_mode'):
+                dbmgtr.version_202605_01()
+            mock_migrate.assert_called_once()
+
+
+class TestVlanMtuConflictsMigrator(object):
+    """
+    A VLAN whose mtu is above one of its members' is lowered to the smallest
+    member's, for CONFIG_DB that a warm upgrade brought back without reload.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    def migrator(self):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', 'dns_nameserver_expected')
+        import db_migrator
+        return db_migrator.DBMigrator(None)
+
+    def test_vlan_above_a_member_is_lowered(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("VLAN", "Vlan30", {"vlanid": "30", "mtu": "9216"})
+        dbmgtr.configDB.set_entry("PORT", "Ethernet0", {"mtu": "9000"})
+        dbmgtr.configDB.set_entry("VLAN_MEMBER", ("Vlan30", "Ethernet0"), {"tagging_mode": "untagged"})
+
+        dbmgtr.migrate_vlan_mtu_conflicts()
+        assert dbmgtr.configDB.get_entry("VLAN", "Vlan30") == {"vlanid": "30", "mtu": "9000"}
+
+        # Idempotent: a second boot finds nothing to change
+        with mock.patch.object(dbmgtr.configDB, 'mod_entry') as mod_entry:
+            dbmgtr.migrate_vlan_mtu_conflicts()
+        mod_entry.assert_not_called()
+
+    def test_vlan_within_its_members_is_left_alone(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("VLAN", "Vlan30", {"vlanid": "30", "mtu": "9000"})
+        dbmgtr.configDB.set_entry("PORT", "Ethernet0", {"mtu": "9000"})
+        dbmgtr.configDB.set_entry("VLAN_MEMBER", ("Vlan30", "Ethernet0"), {"tagging_mode": "untagged"})
+
+        with mock.patch.object(dbmgtr.configDB, 'mod_entry') as mod_entry:
+            dbmgtr.migrate_vlan_mtu_conflicts()
+        mod_entry.assert_not_called()
+
+    def test_wired_into_version_202605_01(self):
+        dbmgtr = self.migrator()
+        import db_migrator
+
+        with mock.patch.object(db_migrator.DBMigrator, 'migrate_vlan_mtu_conflicts') as mock_migrate:
+            with mock.patch.object(db_migrator.DBMigrator, 'migrate_route_performance_knobs'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_bgp_neighbor_peer_type_asn_conflict'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_dangling_interface_references'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_remove_switchport_mode'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_router_interface_vlan_conflicts'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_orphaned_stp_rows'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_evpn_nvo_kernel_mode'):
+                dbmgtr.version_202605_01()
+            mock_migrate.assert_called_once()
+
+
+class TestRemoveSwitchportModeMigrator(object):
+    """
+    PORT and PORTCHANNEL rows carrying the mode field have it dropped.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    def migrator(self):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', 'dns_nameserver_expected')
+        import db_migrator
+        return db_migrator.DBMigrator(None)
+
+    def test_mode_is_removed_and_other_fields_survive(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("PORT", "Ethernet0", {"lanes": "0", "mode": "access"})
+        dbmgtr.configDB.set_entry("PORTCHANNEL", "PortChannel0001", {"mtu": "9100", "mode": "trunk"})
+
+        dbmgtr.migrate_remove_switchport_mode()
+
+        port_entry = dbmgtr.configDB.get_entry("PORT", "Ethernet0")
+        assert "mode" not in port_entry
+        assert port_entry.get("lanes") == "0"
+
+        po_entry = dbmgtr.configDB.get_entry("PORTCHANNEL", "PortChannel0001")
+        assert "mode" not in po_entry
+        assert po_entry.get("mtu") == "9100"
+
+    def test_rows_without_mode_are_left_alone(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("PORT", "Ethernet4", {"lanes": "4"})
+
+        dbmgtr.migrate_remove_switchport_mode()
+
+        assert dbmgtr.configDB.get_entry("PORT", "Ethernet4") == {"lanes": "4"}
+
+    def test_is_idempotent(self):
+        # The migration may run more than once.
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("PORT", "Ethernet8", {"lanes": "8", "mode": "trunk"})
+
+        dbmgtr.migrate_remove_switchport_mode()
+        first = dbmgtr.configDB.get_entry("PORT", "Ethernet8")
+        dbmgtr.migrate_remove_switchport_mode()
+
+        assert dbmgtr.configDB.get_entry("PORT", "Ethernet8") == first
+        assert "mode" not in first
+
+    def test_wired_into_version_202605_01(self):
+        dbmgtr = self.migrator()
+        import db_migrator
+
+        with mock.patch.object(db_migrator.DBMigrator, 'migrate_route_performance_knobs'), \
+                mock.patch.object(db_migrator.DBMigrator, 'migrate_bgp_neighbor_peer_type_asn_conflict'), \
+                mock.patch.object(db_migrator.DBMigrator, 'migrate_dangling_interface_references'), \
+                mock.patch.object(db_migrator.DBMigrator,
+                                  'migrate_remove_switchport_mode') as mock_migrate:
+            dbmgtr.version_202605_01()
+
+        mock_migrate.assert_called_once()
+
+    def test_unreadable_table_does_not_stop_the_other(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("PORTCHANNEL", "PortChannel0001", {"mtu": "9100", "mode": "trunk"})
+        get_table = dbmgtr.configDB.get_table
+
+        def failing_get_table(table):
+            if table == "PORT":
+                raise RuntimeError("read failed")
+            return get_table(table)
+
+        with mock.patch.object(dbmgtr.configDB, 'get_table', side_effect=failing_get_table):
+            dbmgtr.migrate_remove_switchport_mode()
+
+        assert dbmgtr.configDB.get_entry("PORTCHANNEL", "PortChannel0001") == {"mtu": "9100"}
+
+    def test_unwritable_row_does_not_stop_the_others(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("PORT", "Ethernet0", {"lanes": "0", "mode": "access"})
+        dbmgtr.configDB.set_entry("PORT", "Ethernet4", {"lanes": "4", "mode": "trunk"})
+        set_entry = dbmgtr.configDB.set_entry
+
+        def failing_set_entry(table, key, data):
+            if key == "Ethernet0":
+                raise RuntimeError("write failed")
+            return set_entry(table, key, data)
+
+        with mock.patch.object(dbmgtr.configDB, 'set_entry', side_effect=failing_set_entry):
+            dbmgtr.migrate_remove_switchport_mode()
+
+        assert dbmgtr.configDB.get_entry("PORT", "Ethernet0")["mode"] == "access"
+        assert dbmgtr.configDB.get_entry("PORT", "Ethernet4") == {"lanes": "4"}
+
+
+class TestOrphanedStpRowMigrator(object):
+    """
+    Spanning-tree rows whose interface no longer exists are dropped.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    def migrator(self):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', 'dns_nameserver_expected')
+        import db_migrator
+        dbmgtr = db_migrator.DBMigrator(None)
+        dbmgtr.configDB.set_entry("PORT", "Ethernet0", {"lanes": "0"})
+        dbmgtr.configDB.set_entry("PORTCHANNEL", "PortChannel0001", {"mtu": "9100"})
+        return dbmgtr
+
+    def test_rows_of_a_missing_interface_are_removed(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("STP_PORT", "Ethernet8", {"enabled": "true"})
+        dbmgtr.configDB.set_entry("STP_VLAN_PORT", ("Vlan100", "Ethernet8"), {"path_cost": "200"})
+        dbmgtr.configDB.set_entry("STP_MST_PORT", ("0", "PortChannel0002"), {"priority": "128"})
+
+        dbmgtr.migrate_orphaned_stp_rows()
+
+        assert dbmgtr.configDB.get_entry("STP_PORT", "Ethernet8") == {}
+        assert dbmgtr.configDB.get_entry("STP_VLAN_PORT", ("Vlan100", "Ethernet8")) == {}
+        assert dbmgtr.configDB.get_entry("STP_MST_PORT", ("0", "PortChannel0002")) == {}
+
+    def test_rows_of_existing_interfaces_are_left_alone(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("STP_PORT", "Ethernet0", {"enabled": "true"})
+        dbmgtr.configDB.set_entry("STP_PORT", "PortChannel0001", {"enabled": "true", "bpdu_guard": "true"})
+        dbmgtr.configDB.set_entry("STP_VLAN_PORT", ("Vlan100", "Ethernet0"), {"path_cost": "200"})
+        dbmgtr.configDB.set_entry("STP_MST_PORT", ("0", "PortChannel0001"), {"priority": "128"})
+        before = {table: dbmgtr.configDB.get_table(table)
+                  for table in ("STP_PORT", "STP_VLAN_PORT", "STP_MST_PORT")}
+
+        dbmgtr.migrate_orphaned_stp_rows()
+
+        assert {table: dbmgtr.configDB.get_table(table) for table in before} == before
+
+    def test_no_interfaces_at_all_is_a_noop(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("PORT", "Ethernet0", None)
+        dbmgtr.configDB.set_entry("PORTCHANNEL", "PortChannel0001", None)
+        for name in dbmgtr.configDB.get_table("PORT"):
+            dbmgtr.configDB.set_entry("PORT", name, None)
+        for name in dbmgtr.configDB.get_table("PORTCHANNEL"):
+            dbmgtr.configDB.set_entry("PORTCHANNEL", name, None)
+        dbmgtr.configDB.set_entry("STP_PORT", "Ethernet8", {"enabled": "true"})
+
+        dbmgtr.migrate_orphaned_stp_rows()
+
+        assert dbmgtr.configDB.get_entry("STP_PORT", "Ethernet8") == {"enabled": "true"}
+
+    def test_is_idempotent(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("STP_PORT", "Ethernet8", {"enabled": "true"})
+        dbmgtr.configDB.set_entry("STP_PORT", "Ethernet0", {"enabled": "true"})
+
+        dbmgtr.migrate_orphaned_stp_rows()
+        after_first = dbmgtr.configDB.get_table("STP_PORT")
+        dbmgtr.migrate_orphaned_stp_rows()
+
+        assert dbmgtr.configDB.get_table("STP_PORT") == after_first == {"Ethernet0": {"enabled": "true"}}
+
+    def test_unwritable_row_does_not_stop_the_others(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("STP_PORT", "Ethernet8", {"enabled": "true"})
+        dbmgtr.configDB.set_entry("STP_PORT", "Ethernet12", {"enabled": "true"})
+        set_entry = dbmgtr.configDB.set_entry
+
+        def failing_set_entry(table, key, data):
+            if key == "Ethernet8":
+                raise RuntimeError("write failed")
+            return set_entry(table, key, data)
+
+        with mock.patch.object(dbmgtr.configDB, 'set_entry', side_effect=failing_set_entry):
+            dbmgtr.migrate_orphaned_stp_rows()
+
+        assert dbmgtr.configDB.get_entry("STP_PORT", "Ethernet8") == {"enabled": "true"}
+        assert dbmgtr.configDB.get_entry("STP_PORT", "Ethernet12") == {}
+
+    def test_wired_into_version_202605_01(self):
+        dbmgtr = self.migrator()
+        import db_migrator
+
+        with mock.patch.object(db_migrator.DBMigrator, 'migrate_orphaned_stp_rows') as mock_migrate:
+            with mock.patch.object(db_migrator.DBMigrator, 'migrate_route_performance_knobs'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_bgp_neighbor_peer_type_asn_conflict'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_dangling_interface_references'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_remove_switchport_mode'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_router_interface_vlan_conflicts'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_vlan_mtu_conflicts'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_evpn_nvo_kernel_mode'):
+                dbmgtr.version_202605_01()
+            mock_migrate.assert_called_once()
+
+
+class TestDanglingInterfaceReferencesMigrator(object):
+    """
+    A reference to an interface that no longer exists is repaired for each
+    spec the models give a rule: static route nexthops and BFD peers are
+    dropped, with a static route left without a nexthop, link-group elements
+    are removed and a TACPLUS source interface is deleted.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    DANGLING = [
+        ("STATIC_ROUTE_NEXTHOP", ("10.0.0.0/24", "10.1.1.1", "Ethernet8")),
+        ("STATIC_ROUTE_NEXTHOP", ("default", "10.0.1.0/24", "none", "PortChannel0002")),
+        ("STATIC_ROUTE_NEXTHOP", ("default", "10.0.2.0/24", "none", "Vlan200")),
+        ("BFD_PEER_SINGLE_HOP", ("10.1.1.2", "Ethernet12", "default", "null")),
+    ]
+    KEPT = [
+        ("STATIC_ROUTE_NEXTHOP", ("default", "10.0.2.0/24", "10.1.1.1", "Ethernet0")),
+        ("STATIC_ROUTE_NEXTHOP", ("default", "10.0.3.0/24", "10.1.1.1", "PortChannel0001")),
+        ("STATIC_ROUTE_NEXTHOP", ("default", "10.0.4.0/24", "10.1.1.1", "Vlan100")),
+        ("STATIC_ROUTE_NEXTHOP", ("default", "10.0.5.0/24", "10.1.1.1", "eth0")),
+        ("STATIC_ROUTE_NEXTHOP", ("default", "10.0.6.0/24", "10.1.1.1", "none")),
+        ("BFD_PEER_SINGLE_HOP", ("10.1.1.3", "PortChannel0001", "default", "null")),
+        ("BFD_PEER_SINGLE_HOP", ("10.1.1.4", "Vlan100", "default", "null")),
+    ]
+    ROUTES = ["10.0.0.0/24", ("default", "10.0.1.0/24"), ("default", "10.0.2.0/24"), ("default", "10.0.3.0/24")]
+
+    def rules(self):
+        import re
+        from utilities_common.dangling_interface_references import INTERFACE_REFERENCES, InterfaceRule
+        specs = {(spec.table, spec.leaf): spec for spec in INTERFACE_REFERENCES}
+        return {
+            specs["STATIC_ROUTE_NEXTHOP", "ifname"]: InterfaceRule(
+                (((re.compile("eth[0-9]+|sr[0-9]+|none"), False),),), ("PORT", "PORTCHANNEL", "VLAN"), 1),
+            specs["BFD_PEER_SINGLE_HOP", "interface"]: InterfaceRule((), ("PORT", "PORTCHANNEL", "VLAN"), 1),
+            specs["MONITOR_LINK_GROUP", "uplinks"]: InterfaceRule((), ("PORT", "PORTCHANNEL"), 0),
+            specs["MONITOR_LINK_GROUP", "downlinks"]: InterfaceRule((), ("PORT", "PORTCHANNEL"), 0),
+            specs["TACPLUS", "src_intf"]: InterfaceRule(
+                (), ("PORT", "PORTCHANNEL", "VLAN", "LOOPBACK_INTERFACE", "MGMT_PORT"), 0),
+        }
+
+    def migrator(self):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', 'dns_nameserver_expected')
+        import db_migrator
+        dbmgtr = db_migrator.DBMigrator(None)
+        dbmgtr.load_yang_models = mock.Mock()
+        dbmgtr.configDB.set_entry("PORT", "Ethernet0", {"lanes": "0"})
+        dbmgtr.configDB.set_entry("PORTCHANNEL", "PortChannel0001", {"mtu": "9100"})
+        dbmgtr.configDB.set_entry("VLAN", "Vlan100", {"vlanid": "100"})
+        for table, key in self.DANGLING + self.KEPT:
+            dbmgtr.configDB.set_entry(table, key, {"NULL": "NULL"})
+        for key in self.ROUTES:
+            dbmgtr.configDB.set_entry("STATIC_ROUTE", key, {"advertise": "false"})
+        return dbmgtr
+
+    def rows(self, dbmgtr):
+        return {(table, key) for table in ("STATIC_ROUTE_NEXTHOP", "BFD_PEER_SINGLE_HOP")
+                for key in dbmgtr.configDB.get_table(table)}
+
+    def migrate(self, dbmgtr, rules=None):
+        with mock.patch('db_migrator.interface_reference_rules',
+                        return_value=self.rules() if rules is None else rules):
+            dbmgtr.migrate_dangling_interface_references()
+
+    def test_dangling_rows_and_their_orphaned_routes_are_removed(self):
+        dbmgtr = self.migrator()
+        with mock.patch('db_migrator.log.log_warning') as log_warning:
+            self.migrate(dbmgtr)
+
+        assert self.rows(dbmgtr) == set(self.KEPT)
+        # 10.0.2.0/24 keeps its Ethernet0 nexthop, so it stays.
+        assert set(dbmgtr.configDB.get_table("STATIC_ROUTE")) == {("default", "10.0.2.0/24"),
+                                                                  ("default", "10.0.3.0/24")}
+        log_warning.assert_any_call("STATIC_ROUTE_NEXTHOP|10.0.0.0/24|10.1.1.1|Ethernet8 dropped: "
+                                    "ifname Ethernet8 is in none of PORT, PORTCHANNEL, VLAN")
+        log_warning.assert_any_call("BFD_PEER_SINGLE_HOP|10.1.1.2|Ethernet12|default|null dropped: "
+                                    "interface Ethernet12 is in none of PORT, PORTCHANNEL, VLAN")
+        log_warning.assert_any_call("STATIC_ROUTE|default|10.0.1.0/24 dropped: its last nexthop was dropped")
+        log_warning.assert_any_call("STATIC_ROUTE|10.0.0.0/24 dropped: its last nexthop was dropped")
+
+    def test_a_leaf_list_element_and_an_optional_field_are_removed(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("MONITOR_LINK_GROUP", "g1",
+                                  {"uplinks": ["Ethernet0", "Ethernet8"], "downlinks": ["Ethernet12"],
+                                   "description": "d"})
+        dbmgtr.configDB.set_entry("MONITOR_LINK_GROUP", "g2", {"uplinks": ["Ethernet8"]})
+        dbmgtr.configDB.set_entry("TACPLUS", "global", {"src_intf": "Ethernet8", "timeout": "5"})
+        with mock.patch('db_migrator.log.log_warning') as log_warning:
+            self.migrate(dbmgtr)
+
+        assert dbmgtr.configDB.get_entry("MONITOR_LINK_GROUP", "g1") == {"uplinks": ["Ethernet0"],
+                                                                         "description": "d"}
+        # The model gives uplinks no min-elements, so an emptied group stays.
+        assert "g2" in dbmgtr.configDB.get_keys("MONITOR_LINK_GROUP")
+        assert "uplinks" not in dbmgtr.configDB.get_entry("MONITOR_LINK_GROUP", "g2")
+        assert dbmgtr.configDB.get_entry("TACPLUS", "global") == {"timeout": "5"}
+        log_warning.assert_any_call("MONITOR_LINK_GROUP|g1 uplinks Ethernet8 dropped: in none of PORT, PORTCHANNEL")
+        log_warning.assert_any_call("MONITOR_LINK_GROUP|g2 uplinks dropped: Ethernet8 is in none of PORT, "
+                                    "PORTCHANNEL, and it held nothing else")
+        log_warning.assert_any_call("TACPLUS|global src_intf Ethernet8 dropped: it is in none of PORT, PORTCHANNEL, "
+                                    "VLAN, LOOPBACK_INTERFACE, MGMT_PORT")
+
+    def test_a_table_holding_str_and_tuple_keys(self):
+        # get_table gives a one-part key as a str beside the tuples of longer ones.
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("BFD_PEER_SINGLE_HOP", "malformed", {"NULL": "NULL"})
+        self.migrate(dbmgtr)
+
+        assert self.rows(dbmgtr) == set(self.KEPT) | {("BFD_PEER_SINGLE_HOP", "malformed")}
+
+    def bgp_rules(self):
+        import re
+        from utilities_common.dangling_interface_references import INTERFACE_REFERENCES, InterfaceRule, ScopedTarget
+        specs = {(spec.table, spec.leaf): spec for spec in INTERFACE_REFERENCES}
+        return {specs["BGP_NEIGHBOR", "neighbor"]: InterfaceRule(
+                    (((re.compile(r"[0-9.]+"), False),),), ("PORT", "PORTCHANNEL", "VLAN"), 1),
+                specs["BGP_NEIGHBOR_AF", "neighbor"]: InterfaceRule(
+                    (), (ScopedTarget("BGP_NEIGHBOR", 2, 0, 1, 0, "vrf_name"),), 1)}
+
+    def bgp_migrator(self):
+        dbmgtr = self.migrator()
+        for key in (("default", "Vlan100"), ("default", "Vlan200")):
+            dbmgtr.configDB.set_entry("BGP_NEIGHBOR", key, {"asn": "65001"})
+            dbmgtr.configDB.set_entry("BGP_NEIGHBOR_AF", key + ("ipv4_unicast",), {"admin_status": "up"})
+        return dbmgtr
+
+    def test_a_bgp_neighbor_drops_with_its_address_families(self):
+        dbmgtr = self.bgp_migrator()
+        # get_table gives the one-part key as a str beside the tuples.
+        dbmgtr.configDB.set_entry("BGP_NEIGHBOR", "10.0.0.1", {"asn": "65002"})
+        with mock.patch('db_migrator.log.log_warning') as log_warning:
+            self.migrate(dbmgtr, rules=self.bgp_rules())
+
+        assert set(dbmgtr.configDB.get_table("BGP_NEIGHBOR")) == {("default", "Vlan100"), "10.0.0.1"}
+        assert set(dbmgtr.configDB.get_table("BGP_NEIGHBOR_AF")) == {("default", "Vlan100", "ipv4_unicast")}
+        log_warning.assert_any_call("BGP_NEIGHBOR|default|Vlan200 dropped: neighbor Vlan200 is in none of PORT, "
+                                    "PORTCHANNEL, VLAN")
+        log_warning.assert_any_call("BGP_NEIGHBOR_AF|default|Vlan200|ipv4_unicast dropped: neighbor Vlan200 is in "
+                                    "none of BGP_NEIGHBOR of the same vrf_name")
+
+    def test_an_address_family_of_another_vrfs_neighbor_drops(self):
+        dbmgtr = self.bgp_migrator()
+        dbmgtr.configDB.set_entry("BGP_NEIGHBOR_AF", ("Vrf1", "Vlan100", "ipv4_unicast"), {"admin_status": "up"})
+        self.migrate(dbmgtr, rules=self.bgp_rules())
+
+        assert ("Vrf1", "Vlan100", "ipv4_unicast") not in dbmgtr.configDB.get_table("BGP_NEIGHBOR_AF")
+        assert ("default", "Vlan100", "ipv4_unicast") in dbmgtr.configDB.get_table("BGP_NEIGHBOR_AF")
+
+    def test_the_address_families_of_a_neighbor_that_cannot_be_dropped_stay(self):
+        dbmgtr = self.bgp_migrator()
+        set_entry = dbmgtr.configDB.set_entry
+
+        def failing_set_entry(table, key, data):
+            if (table, key) == ("BGP_NEIGHBOR", ("default", "Vlan200")):
+                raise RuntimeError("write failed")
+            return set_entry(table, key, data)
+
+        with mock.patch.object(dbmgtr.configDB, 'set_entry', side_effect=failing_set_entry):
+            self.migrate(dbmgtr, rules=self.bgp_rules())
+
+        assert ("default", "Vlan200") in dbmgtr.configDB.get_table("BGP_NEIGHBOR")
+        assert ("default", "Vlan200", "ipv4_unicast") in dbmgtr.configDB.get_table("BGP_NEIGHBOR_AF")
+
+    def test_an_empty_port_table_keeps_port_references(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("PORT", "Ethernet0", None)
+        dbmgtr.configDB.set_entry("LOOPBACK_INTERFACE", "Loopback0", {"NULL": "NULL"})
+        with mock.patch('db_migrator.log.log_warning') as log_warning:
+            self.migrate(dbmgtr)
+
+        assert self.rows(dbmgtr) == set(self.DANGLING + self.KEPT)
+        log_warning.assert_any_call("No rows in PORT, so the references that may name a port are left alone")
+
+    def test_rows_are_kept_when_the_models_reference_no_table(self):
+        dbmgtr = self.migrator()
+        self.migrate(dbmgtr, rules={})
+
+        assert self.rows(dbmgtr) == set(self.DANGLING + self.KEPT)
+        assert set(dbmgtr.configDB.get_table("STATIC_ROUTE")) == set(self.ROUTES)
+
+    def test_only_the_table_with_a_rule_is_touched(self):
+        dbmgtr = self.migrator()
+        self.migrate(dbmgtr, rules={spec: rule for spec, rule in self.rules().items()
+                                    if spec.table == "BFD_PEER_SINGLE_HOP"})
+
+        assert self.rows(dbmgtr) == set(self.KEPT + self.DANGLING[:3])
+        assert set(dbmgtr.configDB.get_table("STATIC_ROUTE")) == set(self.ROUTES)
+
+    def test_no_rows_loads_no_models(self):
+        dbmgtr = self.migrator()
+        for table, key in self.DANGLING + self.KEPT:
+            dbmgtr.configDB.set_entry(table, key, None)
+
+        dbmgtr.migrate_dangling_interface_references()
+
+        dbmgtr.load_yang_models.assert_not_called()
+
+    def test_every_interface_existing_loads_no_models(self):
+        dbmgtr = self.migrator()
+        for table, key in self.DANGLING:
+            dbmgtr.configDB.set_entry(table, key, None)
+
+        dbmgtr.migrate_dangling_interface_references()
+
+        dbmgtr.load_yang_models.assert_not_called()
+        assert self.rows(dbmgtr) == set(self.KEPT)
+
+    def test_no_interfaces_at_all_is_a_noop(self):
+        dbmgtr = self.migrator()
+        for table in ("PORT", "PORTCHANNEL", "VLAN"):
+            for name in dbmgtr.configDB.get_table(table):
+                dbmgtr.configDB.set_entry(table, name, None)
+
+        with mock.patch.object(dbmgtr.configDB, 'set_entry') as mock_set:
+            self.migrate(dbmgtr)
+
+        mock_set.assert_not_called()
+
+    def test_is_idempotent(self):
+        dbmgtr = self.migrator()
+        self.migrate(dbmgtr)
+        with mock.patch.object(dbmgtr.configDB, 'set_entry') as mock_set:
+            self.migrate(dbmgtr)
+
+        mock_set.assert_not_called()
+        assert self.rows(dbmgtr) == set(self.KEPT)
+
+    def test_unwritable_row_does_not_stop_the_others(self):
+        dbmgtr = self.migrator()
+        set_entry = dbmgtr.configDB.set_entry
+
+        def failing_set_entry(table, key, data):
+            if key == ("10.0.0.0/24", "10.1.1.1", "Ethernet8"):
+                raise RuntimeError("write failed")
+            return set_entry(table, key, data)
+
+        with mock.patch.object(dbmgtr.configDB, 'set_entry', side_effect=failing_set_entry):
+            self.migrate(dbmgtr)
+
+        assert self.rows(dbmgtr) == set(self.KEPT + self.DANGLING[:1])
+        # Its nexthop is still there, so the route stays.
+        assert "10.0.0.0/24" in dbmgtr.configDB.get_table("STATIC_ROUTE")
+        assert ("default", "10.0.1.0/24") not in dbmgtr.configDB.get_table("STATIC_ROUTE")
+
+    def test_unloadable_models_drop_nothing(self):
+        dbmgtr = self.migrator()
+        dbmgtr.load_yang_models.return_value = None
+        dbmgtr.migrate_dangling_interface_references()
+
+        assert self.rows(dbmgtr) == set(self.DANGLING + self.KEPT)
+
+    def test_unreadable_models_change_nothing_and_the_migration_goes_on(self):
+        dbmgtr = self.migrator()
+        others = [name for name in dir(dbmgtr)
+                  if name.startswith('migrate_') and name != 'migrate_dangling_interface_references']
+        with contextlib.ExitStack() as stack:
+            for name in others:
+                stack.enter_context(mock.patch.object(dbmgtr, name))
+            common_ops = stack.enter_context(mock.patch.object(dbmgtr, 'common_migration_ops'))
+            stack.enter_context(mock.patch.object(dbmgtr, 'get_version', return_value='version_202605_01'))
+            log_error = stack.enter_context(mock.patch('db_migrator.log.log_error'))
+            stack.enter_context(mock.patch('db_migrator.interface_reference_rules',
+                                           side_effect=AttributeError("no union_member_types")))
+            dbmgtr.migrate()
+
+        assert self.rows(dbmgtr) == set(self.DANGLING + self.KEPT)
+        log_error.assert_called_once_with(
+            "Could not derive interface reference rules from the YANG models: no union_member_types. "
+            "References left unchanged")
+        common_ops.assert_called_once_with()
+
+    def test_wired_into_version_202605_01(self):
+        dbmgtr = self.migrator()
+        # Stub every migration, so ones added to the handler later cannot fail this test.
+        with contextlib.ExitStack() as stack:
+            stubs = {name: stack.enter_context(mock.patch.object(dbmgtr, name))
+                     for name in dir(dbmgtr) if name.startswith('migrate_')}
+            assert dbmgtr.version_202605_01() is None
+        stubs['migrate_dangling_interface_references'].assert_called_once_with()
+
+
+class TestExtraSystemPortsMigrator(object):
+    """
+    The HWSKU's extra system ports (e.g. the DNX Eventor) are added to a
+    carried-over SYSTEM_PORT table that lacks them.
+    """
+
+    EXTRA_INI = (
+        "# name      speed    index   core_id   core_port_id   num_voq\n"
+        "Eventor0    100000   554     0         223            8\n"
+    )
+    EVENTOR_ROW = {
+        "switch_id": "0", "speed": "100000", "core_index": "0",
+        "core_port_index": "223", "num_voq": "8", "system_port_id": "554",
+    }
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    def migrator(self, switch_type="voq"):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', 'dns_nameserver_expected')
+        import db_migrator
+        dbmgtr = db_migrator.DBMigrator(None)
+        dbmgtr.configDB.mod_entry("DEVICE_METADATA", "localhost",
+                                  {"hostname": "sonic", "asic_name": "Asic0", "switch_type": switch_type})
+        for key in dbmgtr.configDB.get_table("SYSTEM_PORT"):
+            dbmgtr.configDB.set_entry("SYSTEM_PORT", key, None)
+        dbmgtr.configDB.set_entry("SYSTEM_PORT", ("sonic", "Asic0", "Cpu0"), {
+            "switch_id": "0", "speed": "10000", "core_index": "0",
+            "core_port_index": "0", "num_voq": "8", "system_port_id": "0"})
+        dbmgtr.configDB.set_entry("SYSTEM_PORT", ("sonic", "Asic0", "Ethernet0"), {
+            "switch_id": "0", "speed": "400000", "core_index": "0",
+            "core_port_index": "1", "num_voq": "8", "system_port_id": "1"})
+        return dbmgtr
+
+    @contextlib.contextmanager
+    def hwsku_dir(self, tmp_path, extra=EXTRA_INI):
+        port_config = tmp_path / "port_config.ini"
+        port_config.write_text("# name lanes alias index speed\nEthernet0 0,1,2,3 Eth0 1 400000\n")
+        if extra is not None:
+            (tmp_path / "extra_system_ports.ini").write_text(extra)
+        with mock.patch.object(device_info, 'get_path_to_system_port_config_file',
+                               return_value=str(port_config)) as mock_path:
+            yield mock_path
+
+    def test_missing_extra_port_is_added(self, tmp_path):
+        dbmgtr = self.migrator()
+
+        with self.hwsku_dir(tmp_path):
+            dbmgtr.migrate_extra_system_ports()
+
+        assert dbmgtr.configDB.get_entry("SYSTEM_PORT", ("sonic", "Asic0", "Eventor0")) == self.EVENTOR_ROW
+        assert len(dbmgtr.configDB.get_table("SYSTEM_PORT")) == 3
+
+    def test_is_idempotent(self, tmp_path):
+        dbmgtr = self.migrator()
+
+        with self.hwsku_dir(tmp_path):
+            dbmgtr.migrate_extra_system_ports()
+            after_first = dbmgtr.configDB.get_table("SYSTEM_PORT")
+            dbmgtr.migrate_extra_system_ports()
+
+        assert dbmgtr.configDB.get_table("SYSTEM_PORT") == after_first
+
+    def test_existing_row_is_left_alone(self, tmp_path):
+        dbmgtr = self.migrator()
+        mine = dict(self.EVENTOR_ROW, speed="50000")
+        dbmgtr.configDB.set_entry("SYSTEM_PORT", ("sonic", "Asic0", "Eventor0"), mine)
+
+        with self.hwsku_dir(tmp_path):
+            dbmgtr.migrate_extra_system_ports()
+
+        assert dbmgtr.configDB.get_entry("SYSTEM_PORT", ("sonic", "Asic0", "Eventor0")) == mine
+
+    def test_system_port_id_in_use_is_not_added(self, tmp_path):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("SYSTEM_PORT", ("lc2", "Asic0", "Ethernet8"), {
+            "switch_id": "2", "speed": "400000", "core_index": "0",
+            "core_port_index": "2", "num_voq": "8", "system_port_id": "554"})
+
+        with self.hwsku_dir(tmp_path):
+            dbmgtr.migrate_extra_system_ports()
+
+        assert dbmgtr.configDB.get_entry("SYSTEM_PORT", ("sonic", "Asic0", "Eventor0")) == {}
+
+    def test_row_under_an_earlier_hostname_is_not_duplicated(self, tmp_path):
+        dbmgtr = self.migrator()
+        stale = dict(self.EVENTOR_ROW, system_port_id="66")
+        dbmgtr.configDB.set_entry("SYSTEM_PORT", ("oldhost", "Asic0", "Eventor0"), stale)
+
+        with self.hwsku_dir(tmp_path):
+            dbmgtr.migrate_extra_system_ports()
+
+        assert dbmgtr.configDB.get_entry("SYSTEM_PORT", ("sonic", "Asic0", "Eventor0")) == {}
+
+    def test_rows_are_written_to_the_saved_config(self, tmp_path):
+        import db_migrator
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("SYSTEM_PORT", ("sonic", "Asic0", "Eventor0"), self.EVENTOR_ROW)
+        eventor1 = dict(self.EVENTOR_ROW, core_index="4", system_port_id="555")
+        cpu0 = {"switch_id": "0", "core_index": "0", "core_port_index": "0"}
+        config_db_file = tmp_path / "config_db.json"
+        config_db_file.write_text(json.dumps({"SYSTEM_PORT": {"sonic|Asic0|Cpu0": cpu0}}))
+
+        with self.hwsku_dir(tmp_path, extra=self.EXTRA_INI + "Eventor1 100000 555 4 223 8\n"), \
+                mock.patch.object(db_migrator, 'CONFIG_DB_FILE', str(config_db_file)):
+            dbmgtr.migrate_extra_system_ports()
+            first = config_db_file.read_text()
+            dbmgtr.migrate_extra_system_ports()
+
+        assert json.loads(first)["SYSTEM_PORT"] == {"sonic|Asic0|Cpu0": cpu0,
+                                                    "sonic|Asic0|Eventor0": self.EVENTOR_ROW,
+                                                    "sonic|Asic0|Eventor1": eventor1}
+        assert config_db_file.read_text() == first
+
+    def test_keyed_to_this_host_on_a_chassis(self, tmp_path):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("SYSTEM_PORT", ("lc2", "Asic0", "Ethernet0"), {
+            "switch_id": "2", "speed": "400000", "core_index": "0",
+            "core_port_index": "1", "num_voq": "8", "system_port_id": "1001"})
+        dbmgtr.configDB.set_entry("SYSTEM_PORT", ("sonic", "Asic0", "Cpu0"), {
+            "switch_id": "4", "speed": "10000", "core_index": "0",
+            "core_port_index": "0", "num_voq": "8", "system_port_id": "0"})
+        dbmgtr.configDB.mod_entry("SYSTEM_PORT", ("sonic", "Asic0", "Ethernet0"), {"switch_id": "4"})
+
+        with self.hwsku_dir(tmp_path):
+            dbmgtr.migrate_extra_system_ports()
+
+        assert dbmgtr.configDB.get_entry("SYSTEM_PORT", ("sonic", "Asic0", "Eventor0")) == \
+            dict(self.EVENTOR_ROW, switch_id="4")
+        assert dbmgtr.configDB.get_entry("SYSTEM_PORT", ("lc2", "Asic0", "Eventor0")) == {}
+
+    def test_no_extra_system_ports_file_is_a_noop(self, tmp_path):
+        dbmgtr = self.migrator()
+        before = dbmgtr.configDB.get_table("SYSTEM_PORT")
+
+        with self.hwsku_dir(tmp_path, extra=None):
+            dbmgtr.migrate_extra_system_ports()
+
+        assert dbmgtr.configDB.get_table("SYSTEM_PORT") == before
+
+    def test_not_a_voq_switch_is_a_noop(self, tmp_path):
+        dbmgtr = self.migrator(switch_type="switch")
+        before = dbmgtr.configDB.get_table("SYSTEM_PORT")
+
+        with self.hwsku_dir(tmp_path):
+            dbmgtr.migrate_extra_system_ports()
+
+        assert dbmgtr.configDB.get_table("SYSTEM_PORT") == before
+
+    def test_no_local_system_ports_is_a_noop(self, tmp_path):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.mod_entry("DEVICE_METADATA", "localhost", {"hostname": "other"})
+        before = dbmgtr.configDB.get_table("SYSTEM_PORT")
+
+        with self.hwsku_dir(tmp_path):
+            dbmgtr.migrate_extra_system_ports()
+
+        assert dbmgtr.configDB.get_table("SYSTEM_PORT") == before
+
+    def test_existing_config_gets_eventor_and_keeps_its_rows(self, tmp_path):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', 'system-port-eventor-input')
+        import db_migrator
+        with mock.patch.object(device_info, 'get_sonic_version_info', get_sonic_version_info_broadcom):
+            dbmgtr = db_migrator.DBMigrator(None)
+        eventor = {'core_index': '0', 'core_port_index': '230', 'num_voq': '8',
+                   'speed': '10000', 'switch_id': '0', 'system_port_id': '330'}
+        cpu = {'core_index': '9', 'core_port_index': '9', 'num_voq': '8',
+               'speed': '10000', 'switch_id': '0', 'system_port_id': '9'}
+        extra = {'humm170|Asic0|Eventor0': eventor, 'humm170|Asic0|Cpu0': cpu}
+
+        with self.hwsku_dir(tmp_path, extra=None) as mock_path, \
+                mock.patch.object(db_migrator, 'get_extra_system_ports', return_value=extra) as m:
+            dbmgtr.migrate_extra_system_ports()
+
+        m.assert_called_once_with(dbmgtr.hwsku, 'humm170', 'Asic0', '0', mock_path.return_value)
+        assert dbmgtr.configDB.get_entry('SYSTEM_PORT', ('humm170', 'Asic0', 'Eventor0')) == eventor
+        # An existing row is never overwritten.
+        assert dbmgtr.configDB.get_entry('SYSTEM_PORT', ('humm170', 'Asic0', 'Cpu0'))['system_port_id'] == '0'
+
+    def test_single_asic_looks_up_the_hwsku_port_config(self, tmp_path):
+        dbmgtr = self.migrator()
+
+        with self.hwsku_dir(tmp_path) as mock_path:
+            dbmgtr.migrate_extra_system_ports()
+
+        mock_path.assert_called_once_with(dbmgtr.hwsku, None)
+
+    def test_asic_namespace_looks_up_that_asics_port_config(self, tmp_path):
+        dbmgtr = self.migrator()
+        dbmgtr.namespace = 'asic0'
+
+        with self.hwsku_dir(tmp_path) as mock_path:
+            dbmgtr.migrate_extra_system_ports()
+
+        mock_path.assert_called_once_with(dbmgtr.hwsku, '0')
+        assert dbmgtr.configDB.get_entry("SYSTEM_PORT", ("sonic", "Asic0", "Eventor0")) == self.EVENTOR_ROW
+
+    def test_wired_into_version_202605_01(self):
+        dbmgtr = self.migrator()
+        import db_migrator
+
+        with mock.patch.object(db_migrator.DBMigrator, 'migrate_extra_system_ports') as mock_migrate:
+            with mock.patch.object(db_migrator.DBMigrator, 'migrate_route_performance_knobs'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_bgp_neighbor_peer_type_asn_conflict'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_dangling_interface_references'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_remove_switchport_mode'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_router_interface_vlan_conflicts'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_vlan_mtu_conflicts'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_orphaned_stp_rows'), \
+                    mock.patch.object(db_migrator.DBMigrator, 'migrate_evpn_nvo_kernel_mode'):
+                dbmgtr.version_202605_01()
+            mock_migrate.assert_called_once()
+
+
+class TestSystemPortIdsMigrator(object):
+    """
+    SYSTEM_PORT ids from a one-id-per-port config are renumbered to the
+    platform.json numbering, where each front-panel port owns a block of ids.
+    """
+
+    PLATFORM_JSON = {"interfaces": {"Ethernet0": {
+        "index": "1,1,1,1,2,2,2,2",
+        "lanes": "144,145,146,147,148,149,150,151",
+        "core_id": "2,2,2,2,2,2,2,2",
+        "core_port_id": "17,18,19,20,21,22,23,24",
+        "breakout_modes": {"2x400G": ["Port1", "Port2"],
+                           "8x100G": ["Port1/1", "Port1/2", "Port1/3", "Port1/4",
+                                      "Port2/1", "Port2/2", "Port2/3", "Port2/4"]}}}}
+    EXTRA_INI = (
+        "# name      speed    index   core_id   core_port_id   num_voq\n"
+        "Eventor0    100000   554     0         223            8\n"
+    )
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    @staticmethod
+    def port(index, subport, core_port_id, speed="400000"):
+        return {"index": str(index), "subport": str(subport), "core_id": "2",
+                "core_port_id": str(core_port_id), "num_voq": "8", "speed": speed}
+
+    @staticmethod
+    def sysport(system_port_id, core_port_index, speed="400000"):
+        return {"switch_id": "0", "speed": speed, "core_index": "2", "core_port_index": str(core_port_index),
+                "num_voq": "8", "system_port_id": str(system_port_id)}
+
+    def migrator(self, switch_type="voq"):
+        """Ethernet0 in 2x400G and Ethernet4 broken out to 4x100G, numbered one id per port."""
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', 'dns_nameserver_expected')
+        import db_migrator
+        with mock.patch.object(device_info, 'get_sonic_version_info', get_sonic_version_info_broadcom):
+            dbmgtr = db_migrator.DBMigrator(None)
+        dbmgtr.configDB.mod_entry("DEVICE_METADATA", "localhost",
+                                  {"hostname": "sonic", "asic_name": "Asic0", "switch_type": switch_type})
+        for table in ("PORT", "SYSTEM_PORT"):
+            for key in dbmgtr.configDB.get_table(table):
+                dbmgtr.configDB.set_entry(table, key, None)
+        dbmgtr.configDB.set_entry("PORT", "Ethernet0", self.port(1, 0, 17))
+        old = {"Cpu0": self.sysport(0, 0, "10000"), "Ethernet0": self.sysport(1, 17)}
+        for sub in range(4):
+            dbmgtr.configDB.set_entry("PORT", "Ethernet%d" % (4 + sub), self.port(2, sub + 1, 21 + sub, "100000"))
+            old["Ethernet%d" % (4 + sub)] = self.sysport(2 + sub, 21 + sub, "100000")
+        old["Eventor0"] = dict(self.sysport(6, 223, "100000"), core_index="0")
+        for name, row in old.items():
+            dbmgtr.configDB.set_entry("SYSTEM_PORT", ("sonic", "Asic0", name), row)
+        dbmgtr.stateDB.delete(dbmgtr.stateDB.STATE_DB, 'WARM_RESTART_ENABLE_TABLE|system')
+        dbmgtr.stateDB.delete(dbmgtr.stateDB.STATE_DB, 'WARM_RESTART_ENABLE_TABLE|swss')
+        return dbmgtr
+
+    def ids(self, dbmgtr):
+        return {key[2]: row["system_port_id"] for key, row in dbmgtr.configDB.get_table("SYSTEM_PORT").items()}
+
+    @contextlib.contextmanager
+    def platform(self, tmp_path, platform_json=True):
+        """A HWSKU dir with hwsku.json and extra_system_ports.ini, and port_config.ini only if asked."""
+        import db_migrator
+        pjson = tmp_path / "platform.json"
+        pjson.write_text(json.dumps(self.PLATFORM_JSON))
+        (tmp_path / "hwsku.json").write_text(json.dumps({"interfaces": {}}))
+        (tmp_path / "extra_system_ports.ini").write_text(self.EXTRA_INI)
+        port_config = tmp_path / "port_config.ini"
+        if not platform_json:
+            port_config.write_text("# name lanes alias index speed\nEthernet0 144,145,146,147 Port1 1 400000\n")
+        with mock.patch.object(device_info, 'get_path_to_port_config_file',
+                               return_value=str(pjson if platform_json else port_config)), \
+                mock.patch.object(device_info, 'get_path_to_system_port_config_file',
+                                  return_value=None if platform_json else str(port_config)), \
+                mock.patch.object(db_migrator, 'get_hwsku_file_name', return_value=str(tmp_path / "hwsku.json")):
+            yield
+
+    def test_ids_follow_the_platform_json_numbering(self, tmp_path):
+        dbmgtr = self.migrator()
+        before = dbmgtr.configDB.get_table("SYSTEM_PORT")
+
+        with self.platform(tmp_path):
+            dbmgtr.migrate_system_port_ids()
+
+        assert self.ids(dbmgtr) == {"Cpu0": "0", "Ethernet0": "1", "Ethernet4": "5", "Ethernet5": "6",
+                                    "Ethernet6": "7", "Ethernet7": "8", "Eventor0": "554"}
+        # Only system_port_id changes.
+        after = dbmgtr.configDB.get_table("SYSTEM_PORT")
+        assert {k: dict(v, system_port_id=None) for k, v in after.items()} == \
+            {k: dict(v, system_port_id=None) for k, v in before.items()}
+
+    def test_is_idempotent(self, tmp_path):
+        dbmgtr = self.migrator()
+
+        with self.platform(tmp_path):
+            dbmgtr.migrate_system_port_ids()
+            after_first = dbmgtr.configDB.get_table("SYSTEM_PORT")
+            with mock.patch.object(dbmgtr.configDB, 'mod_entry') as mod_entry:
+                dbmgtr.migrate_system_port_ids()
+
+        mod_entry.assert_not_called()
+        assert dbmgtr.configDB.get_table("SYSTEM_PORT") == after_first
+
+    @pytest.mark.parametrize("name", ["system", "swss"])
+    def test_warm_start_is_a_noop(self, tmp_path, name):
+        dbmgtr = self.migrator()
+        dbmgtr.stateDB.set(dbmgtr.stateDB.STATE_DB, 'WARM_RESTART_ENABLE_TABLE|' + name, 'enable', 'true')
+        before = dbmgtr.configDB.get_table("SYSTEM_PORT")
+
+        with self.platform(tmp_path):
+            dbmgtr.migrate_system_port_ids()
+
+        dbmgtr.stateDB.delete(dbmgtr.stateDB.STATE_DB, 'WARM_RESTART_ENABLE_TABLE|' + name)
+        assert dbmgtr.configDB.get_table("SYSTEM_PORT") == before
+
+    def test_other_switches_rows_is_a_noop(self, tmp_path):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("SYSTEM_PORT", ("lc2", "Asic0", "Ethernet0"),
+                                  dict(self.sysport(1001, 17), switch_id="2"))
+        before = dbmgtr.configDB.get_table("SYSTEM_PORT")
+
+        with self.platform(tmp_path):
+            dbmgtr.migrate_system_port_ids()
+
+        assert dbmgtr.configDB.get_table("SYSTEM_PORT") == before
+
+    def test_not_a_voq_switch_is_a_noop(self, tmp_path):
+        dbmgtr = self.migrator(switch_type="switch")
+        before = dbmgtr.configDB.get_table("SYSTEM_PORT")
+
+        with self.platform(tmp_path):
+            dbmgtr.migrate_system_port_ids()
+
+        assert dbmgtr.configDB.get_table("SYSTEM_PORT") == before
+
+    def test_ports_from_port_config_ini_is_a_noop(self, tmp_path):
+        dbmgtr = self.migrator()
+        before = dbmgtr.configDB.get_table("SYSTEM_PORT")
+
+        with self.platform(tmp_path, platform_json=False):
+            dbmgtr.migrate_system_port_ids()
+
+        assert dbmgtr.configDB.get_table("SYSTEM_PORT") == before
+
+    def test_id_collision_writes_nothing(self, tmp_path):
+        dbmgtr = self.migrator()
+        # A row the numbering does not cover keeps id 5, which Ethernet4 would get.
+        dbmgtr.configDB.set_entry("SYSTEM_PORT", ("sonic", "Asic0", "Other0"), self.sysport(5, 99))
+        dbmgtr.configDB.mod_entry("SYSTEM_PORT", ("sonic", "Asic0", "Ethernet4"), {"system_port_id": "9"})
+        before = dbmgtr.configDB.get_table("SYSTEM_PORT")
+        import db_migrator
+
+        with self.platform(tmp_path), mock.patch.object(db_migrator.log, 'log_error') as log_error:
+            dbmgtr.migrate_system_port_ids()
+
+        assert dbmgtr.configDB.get_table("SYSTEM_PORT") == before
+        # The log names the rows that would share an id.
+        assert "'5': ['Ethernet4', 'Other0']" in log_error.call_args[0][0]
+
+    def test_port_without_voq_fields_writes_nothing(self, tmp_path):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("PORT", "Ethernet8", {"index": "3", "lanes": "152"})
+        before = dbmgtr.configDB.get_table("SYSTEM_PORT")
+
+        with self.platform(tmp_path):
+            dbmgtr.migrate_system_port_ids()
+
+        assert dbmgtr.configDB.get_table("SYSTEM_PORT") == before
+
+    def test_portconfig_without_the_helpers_writes_nothing(self, tmp_path):
+        dbmgtr = self.migrator()
+        before = dbmgtr.configDB.get_table("SYSTEM_PORT")
+        import db_migrator
+        # An older sonic-config-engine: portconfig without the platform.json numbering helpers
+        old_portconfig = type(sys)('portconfig')
+
+        with self.platform(tmp_path), mock.patch.dict(sys.modules, {'portconfig': old_portconfig}), \
+                mock.patch.object(db_migrator.log, 'log_error') as log_error:
+            dbmgtr.migrate_system_port_ids()
+
+        assert dbmgtr.configDB.get_table("SYSTEM_PORT") == before
+        assert log_error.call_args[0][0].startswith("Not renumbering SYSTEM_PORT")
+
+    def test_failed_write_is_logged_and_the_others_are_written(self, tmp_path):
+        dbmgtr = self.migrator()
+        import db_migrator
+        mod_entry = dbmgtr.configDB.mod_entry
+
+        def fail_ethernet5(table, key, data):
+            if key[2] == "Ethernet5":
+                raise RuntimeError("redis down")
+            mod_entry(table, key, data)
+
+        with self.platform(tmp_path), mock.patch.object(dbmgtr.configDB, 'mod_entry', side_effect=fail_ethernet5), \
+                mock.patch.object(db_migrator.log, 'log_error') as log_error:
+            dbmgtr.migrate_system_port_ids()
+
+        assert self.ids(dbmgtr) == {"Cpu0": "0", "Ethernet0": "1", "Ethernet4": "5", "Ethernet5": "3",
+                                    "Ethernet6": "7", "Ethernet7": "8", "Eventor0": "554"}
+        log_error.assert_called_once_with("Failed to renumber SYSTEM_PORT|sonic|Asic0|Ethernet5: redis down")
+
+    def test_wired_into_version_202605_01(self):
+        dbmgtr = self.migrator()
+
+        with contextlib.ExitStack() as stack:
+            stubs = {name: stack.enter_context(mock.patch.object(dbmgtr, name))
+                     for name in dir(dbmgtr) if name.startswith('migrate_')}
+            dbmgtr.version_202605_01()
+
+        stubs['migrate_system_port_ids'].assert_called_once_with()
+
+
+class TestEvpnNvoKernelModeMigrator(object):
+    """
+    An EVPN NVO without kernel_mode whose VTEP can't have a single VXLAN
+    device gets per_vni.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    def migrator(self, mapped=("vtep1",)):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', 'dns_nameserver_expected')
+        import db_migrator
+        dbmgtr = db_migrator.DBMigrator(None)
+        dbmgtr.configDB.set_entry("VXLAN_TUNNEL", "vtep1", {"src_ip": "1.1.1.1"})
+        dbmgtr.configDB.set_entry("VXLAN_EVPN_NVO", "nvo1", {"source_vtep": "vtep1"})
+        for i, vtep in enumerate(mapped):
+            vlan = 100 + i
+            dbmgtr.configDB.set_entry("VXLAN_TUNNEL_MAP", (vtep, f"map_{vlan}0_Vlan{vlan}"),
+                                      {"vlan": f"Vlan{vlan}", "vni": f"{vlan}0"})
+        # The test environment has no YANG models to load.
+        dbmgtr.yang_models_have_nvo_kernel_mode = mock.Mock(return_value=True)
+        return dbmgtr
+
+    def kernel_mode(self, dbmgtr):
+        return dbmgtr.configDB.get_entry("VXLAN_EVPN_NVO", "nvo1").get("kernel_mode")
+
+    def test_a_vnet_beside_the_maps_gets_per_vni(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("VNET", "Vnet1", {"vxlan_tunnel": "vtep1", "vni": "10000"})
+
+        dbmgtr.migrate_evpn_nvo_kernel_mode()
+
+        assert dbmgtr.configDB.get_entry("VXLAN_EVPN_NVO", "nvo1") == {"source_vtep": "vtep1",
+                                                                       "kernel_mode": "per_vni"}
+
+    def test_models_without_kernel_mode_leave_the_nvo_alone(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("VNET", "Vnet1", {"vxlan_tunnel": "vtep1", "vni": "10000"})
+        dbmgtr.yang_models_have_nvo_kernel_mode.return_value = False
+
+        dbmgtr.migrate_evpn_nvo_kernel_mode()
+
+        assert self.kernel_mode(dbmgtr) is None
+
+    def test_the_models_are_not_loaded_when_no_nvo_needs_per_vni(self):
+        dbmgtr = self.migrator()
+
+        dbmgtr.migrate_evpn_nvo_kernel_mode()
+
+        assert self.kernel_mode(dbmgtr) is None
+        dbmgtr.yang_models_have_nvo_kernel_mode.assert_not_called()
+
+    def test_a_map_on_another_tunnel_gets_per_vni(self):
+        dbmgtr = self.migrator(mapped=("vtep1", "vtep2"))
+        dbmgtr.configDB.set_entry("VXLAN_TUNNEL", "vtep2", {"src_ip": "2.2.2.2"})
+
+        dbmgtr.migrate_evpn_nvo_kernel_mode()
+
+        assert self.kernel_mode(dbmgtr) == "per_vni"
+
+    def test_a_dst_ip_on_the_source_vtep_gets_per_vni(self):
+        dbmgtr = self.migrator(mapped=())
+        dbmgtr.configDB.set_entry("VXLAN_TUNNEL", "vtep1", {"src_ip": "1.1.1.1", "dst_ip": "3.3.3.3"})
+
+        dbmgtr.migrate_evpn_nvo_kernel_mode()
+
+        assert self.kernel_mode(dbmgtr) == "per_vni"
+
+    def test_maps_alone_stay_svd(self):
+        dbmgtr = self.migrator()
+
+        dbmgtr.migrate_evpn_nvo_kernel_mode()
+
+        assert self.kernel_mode(dbmgtr) is None
+
+    def test_a_vnet_without_maps_stays_svd(self):
+        dbmgtr = self.migrator(mapped=())
+        dbmgtr.configDB.set_entry("VNET", "Vnet1", {"vxlan_tunnel": "vtep1", "vni": "10000"})
+
+        dbmgtr.migrate_evpn_nvo_kernel_mode()
+
+        assert self.kernel_mode(dbmgtr) is None
+
+    def test_a_set_kernel_mode_is_left_alone(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.mod_entry("VXLAN_EVPN_NVO", "nvo1", {"kernel_mode": "svd"})
+        dbmgtr.configDB.set_entry("VNET", "Vnet1", {"vxlan_tunnel": "vtep1", "vni": "10000"})
+
+        dbmgtr.migrate_evpn_nvo_kernel_mode()
+
+        assert self.kernel_mode(dbmgtr) == "svd"
+
+    def test_wired_into_version_202605_01(self):
+        dbmgtr = self.migrator()
+        import db_migrator
+
+        with mock.patch.object(db_migrator.DBMigrator, 'migrate_evpn_nvo_kernel_mode') as mock_migrate, \
+                mock.patch.object(db_migrator.DBMigrator, 'migrate_route_performance_knobs'), \
+                mock.patch.object(db_migrator.DBMigrator, 'migrate_bgp_neighbor_peer_type_asn_conflict'), \
+                mock.patch.object(db_migrator.DBMigrator, 'migrate_dangling_interface_references'), \
+                mock.patch.object(db_migrator.DBMigrator, 'migrate_remove_switchport_mode'), \
+                mock.patch.object(db_migrator.DBMigrator, 'migrate_router_interface_vlan_conflicts'), \
+                mock.patch.object(db_migrator.DBMigrator, 'migrate_vlan_mtu_conflicts'), \
+                mock.patch.object(db_migrator.DBMigrator, 'migrate_switch_trimming_fixed_size'), \
+                mock.patch.object(db_migrator.DBMigrator, 'migrate_orphaned_stp_rows'):
+            dbmgtr.version_202605_01()
+        mock_migrate.assert_called_once()
+
+
+class TestSwitchTrimmingFixedSizeMigrator(object):
+    """
+    SWITCH_TRIMMING|GLOBAL size is dropped on platforms that declare a fixed trim size.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+        device_info.get_sonic_version_info = get_sonic_version_info_broadcom
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    def migrator(self):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', 'dns_nameserver_expected')
+        import db_migrator
+        return db_migrator.DBMigrator(None)
+
+    @staticmethod
+    def platform_dir(tmp_path, capabilities):
+        with open(os.path.join(str(tmp_path), "feature_capabilities.json"), "w") as f:
+            json.dump(capabilities, f)
+        return mock.patch.object(device_info, 'get_path_to_platform_dir', return_value=str(tmp_path))
+
+    def test_size_is_removed_and_other_fields_survive(self, tmp_path):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("SWITCH_TRIMMING", "GLOBAL", {"size": "206", "dscp_value": "20", "queue_index": "7"})
+
+        with self.platform_dir(tmp_path, {"trimming_capabilities": {"trim_size_fixed": 206}}):
+            dbmgtr.migrate_switch_trimming_fixed_size()
+
+        assert dbmgtr.configDB.get_entry("SWITCH_TRIMMING", "GLOBAL") == {"dscp_value": "20", "queue_index": "7"}
+
+    def test_row_with_only_size_is_removed(self, tmp_path):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("SWITCH_TRIMMING", "GLOBAL", {"size": "392"})
+
+        with self.platform_dir(tmp_path, {"trimming_capabilities": {"trim_size_fixed": 392}}):
+            dbmgtr.migrate_switch_trimming_fixed_size()
+
+        assert dbmgtr.configDB.get_entry("SWITCH_TRIMMING", "GLOBAL") == {}
+
+    @pytest.mark.parametrize("capabilities", [{}, {"trimming_capabilities": {}}], ids=["no-block", "no-fixed-size"])
+    def test_size_is_kept_without_a_fixed_size(self, tmp_path, capabilities):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("SWITCH_TRIMMING", "GLOBAL", {"size": "128", "dscp_value": "20"})
+
+        with self.platform_dir(tmp_path, capabilities):
+            dbmgtr.migrate_switch_trimming_fixed_size()
+
+        assert dbmgtr.configDB.get_entry("SWITCH_TRIMMING", "GLOBAL") == {"size": "128", "dscp_value": "20"}
+
+    def test_size_is_kept_without_a_platform_dir(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("SWITCH_TRIMMING", "GLOBAL", {"size": "128"})
+
+        with mock.patch.object(device_info, 'get_path_to_platform_dir',
+                               side_effect=OSError("Failed to locate platform directory")):
+            dbmgtr.migrate_switch_trimming_fixed_size()
+
+        assert dbmgtr.configDB.get_entry("SWITCH_TRIMMING", "GLOBAL") == {"size": "128"}
+
+    def test_wired_into_version_202605_01(self):
+        dbmgtr = self.migrator()
+        import db_migrator
+
+        with mock.patch.object(db_migrator.DBMigrator, 'migrate_switch_trimming_fixed_size') as mock_migrate, \
+                mock.patch.object(db_migrator.DBMigrator, 'migrate_route_performance_knobs'), \
+                mock.patch.object(db_migrator.DBMigrator, 'migrate_bgp_neighbor_peer_type_asn_conflict'), \
+                mock.patch.object(db_migrator.DBMigrator, 'migrate_dangling_interface_references'), \
+                mock.patch.object(db_migrator.DBMigrator, 'migrate_remove_switchport_mode'), \
+                mock.patch.object(db_migrator.DBMigrator, 'migrate_router_interface_vlan_conflicts'), \
+                mock.patch.object(db_migrator.DBMigrator, 'migrate_vlan_mtu_conflicts'), \
+                mock.patch.object(db_migrator.DBMigrator, 'migrate_evpn_nvo_kernel_mode'), \
+                mock.patch.object(db_migrator.DBMigrator, 'migrate_orphaned_stp_rows'):
+            assert dbmgtr.version_202605_01() is None
+        mock_migrate.assert_called_once()
+
+
+class TestFrrMgmtFrameworkSeparatedPairMigrator(object):
+    """
+    Separated routing mode with frr_mgmt_framework_config on leaves the bgp
+    container without a loaded frr.conf, so the flag is turned off, unless
+    minigraph or golden config set it explicitly.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    def migrator(self, metadata, source=None):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', 'dns_nameserver_expected')
+        import db_migrator
+        dbmgtr = db_migrator.DBMigrator(None)
+        dbmgtr.configDB.set_entry('DEVICE_METADATA', 'localhost', dict(metadata, hostname='dut'))
+        dbmgtr.config_src_data = source
+        return dbmgtr
+
+    def flag(self, dbmgtr):
+        return dbmgtr.configDB.get_entry('DEVICE_METADATA', 'localhost').get('frr_mgmt_framework_config')
+
+    @pytest.mark.parametrize('metadata', [
+        {'docker_routing_config_mode': 'separated', 'frr_mgmt_framework_config': 'true'},
+        {'frr_mgmt_framework_config': 'true'},
+    ], ids=['separated', 'mode_unset'])
+    def test_separated_with_the_flag_on_turns_it_off(self, metadata):
+        dbmgtr = self.migrator(metadata)
+
+        dbmgtr.migrate_frr_mgmt_framework_separated_pair()
+
+        assert self.flag(dbmgtr) == 'false'
+        # Nothing else in the row changes.
+        row = dbmgtr.configDB.get_entry('DEVICE_METADATA', 'localhost')
+        assert row.get('hostname') == 'dut'
+        assert row.get('docker_routing_config_mode') == metadata.get('docker_routing_config_mode')
+
+    @pytest.mark.parametrize('metadata,flag', [
+        ({'docker_routing_config_mode': 'unified', 'frr_mgmt_framework_config': 'true'}, 'true'),
+        ({'docker_routing_config_mode': 'split-unified', 'frr_mgmt_framework_config': 'true'}, 'true'),
+        ({'docker_routing_config_mode': 'split', 'frr_mgmt_framework_config': 'true'}, 'true'),
+        ({'docker_routing_config_mode': 'separated', 'frr_mgmt_framework_config': 'false'}, 'false'),
+        ({'docker_routing_config_mode': 'separated'}, None),
+    ], ids=['unified', 'split_unified', 'split', 'separated_off', 'separated_unset'])
+    def test_other_pairs_are_left_alone(self, metadata, flag):
+        dbmgtr = self.migrator(metadata)
+
+        dbmgtr.migrate_frr_mgmt_framework_separated_pair()
+
+        assert self.flag(dbmgtr) == flag
+
+    def test_an_explicit_flag_from_minigraph_is_kept_with_a_warning(self):
+        import db_migrator
+        dbmgtr = self.migrator(
+            {'docker_routing_config_mode': 'separated', 'frr_mgmt_framework_config': 'true'},
+            source={'DEVICE_METADATA': {'localhost': {'docker_routing_config_mode': 'separated',
+                                                      'frr_mgmt_framework_config': 'true'}}})
+
+        with mock.patch.object(db_migrator.log, 'log_warning') as warn:
+            dbmgtr.migrate_frr_mgmt_framework_separated_pair()
+
+        assert self.flag(dbmgtr) == 'true'
+        warn.assert_called_once()
+        assert 'frr.conf' in warn.call_args[0][0]
+
+    def test_a_source_without_the_flag_does_not_count_as_explicit(self):
+        dbmgtr = self.migrator(
+            {'docker_routing_config_mode': 'separated', 'frr_mgmt_framework_config': 'true'},
+            source={'DEVICE_METADATA': {'localhost': {'docker_routing_config_mode': 'separated'}}})
+
+        dbmgtr.migrate_frr_mgmt_framework_separated_pair()
+
+        assert self.flag(dbmgtr) == 'false'
+
+    def test_upgrade_path_init_cfg_default_is_undone(self, tmp_path):
+        """The upgrade itself: a saved separated config with no flag, an init_cfg
+        that turns the flag on, and common_migration_ops merging the two."""
+        import db_migrator
+        init_cfg = tmp_path / 'init_cfg.json'
+        init_cfg.write_text(json.dumps({'DEVICE_METADATA': {'localhost': {
+            'docker_routing_config_mode': 'unified', 'frr_mgmt_framework_config': 'true'}}}))
+        dbmgtr = self.migrator({'docker_routing_config_mode': 'separated'})
+
+        with mock.patch.object(db_migrator, 'INIT_CFG_FILE', str(init_cfg)):
+            dbmgtr.common_migration_ops()
+
+        row = dbmgtr.configDB.get_entry('DEVICE_METADATA', 'localhost')
+        # The merge kept the saved mode and added the default flag; the pair is then undone.
+        assert row.get('docker_routing_config_mode') == 'separated'
+        assert row.get('frr_mgmt_framework_config') == 'false'
+
+
+class TestPfcAsymUnsupportedMigrator(object):
+    """
+    PORT pfc_asym "on" is set back to "off": asymmetric PFC is unsupported.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    def migrator(self):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', 'pfc_asym_unsupported_input')
+        import db_migrator
+        return db_migrator.DBMigrator(None)
+
+    def test_on_is_set_to_off_and_other_ports_are_kept(self):
+        dbmgtr = self.migrator()
+        assert dbmgtr.configDB.get_entry("PORT", "Ethernet0")["pfc_asym"] == "on"
+
+        dbmgtr.migrate_pfc_asym_unsupported()
+
+        assert dbmgtr.configDB.get_entry("PORT", "Ethernet0") == {"lanes": "0,1", "mtu": "9100", "pfc_asym": "off"}
+        assert dbmgtr.configDB.get_entry("PORT", "Ethernet4") == {"lanes": "2,3", "pfc_asym": "off"}
+        assert dbmgtr.configDB.get_entry("PORT", "Ethernet8") == {"lanes": "4,5"}
+
+    def test_running_again_changes_nothing(self):
+        dbmgtr = self.migrator()
+        assert dbmgtr.configDB.get_entry("PORT", "Ethernet0")["pfc_asym"] == "on"
+
+        dbmgtr.migrate_pfc_asym_unsupported()
+        with mock.patch.object(dbmgtr.configDB, 'mod_entry') as mock_mod:
+            dbmgtr.migrate_pfc_asym_unsupported()
+
+        mock_mod.assert_not_called()
+        assert dbmgtr.configDB.get_entry("PORT", "Ethernet0")["pfc_asym"] == "off"
+
+    def test_wired_into_version_202605_01(self):
+        dbmgtr = self.migrator()
+        # Stub every migration, so ones added to the handler later cannot fail this test.
+        with contextlib.ExitStack() as stack:
+            stubs = {name: stack.enter_context(mock.patch.object(dbmgtr, name))
+                     for name in dir(dbmgtr) if name.startswith('migrate_')}
+            assert dbmgtr.version_202605_01() is None
+        stubs['migrate_pfc_asym_unsupported'].assert_called_once_with()
+
+
+class TestHeadroomTypeOutsideDynamicModelMigrator(object):
+    """
+    A BUFFER_PROFILE headroom_type other than static is dropped outside the dynamic buffer model.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    def migrator(self):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', 'headroom_type_outside_dynamic_model_input')
+        import db_migrator
+        return db_migrator.DBMigrator(None)
+
+    def test_dynamic_is_dropped_and_other_profiles_are_kept(self):
+        dbmgtr = self.migrator()
+        assert dbmgtr.configDB.get_entry("BUFFER_PROFILE", "pg_lossless_profile")["headroom_type"] == "dynamic"
+
+        dbmgtr.migrate_headroom_type_outside_dynamic_model()
+
+        assert dbmgtr.configDB.get_entry("BUFFER_PROFILE", "pg_lossless_profile") == {
+            "pool": "ingress_lossless_pool", "xon": "18432", "xoff": "32768", "size": "18432", "dynamic_th": "0"}
+        assert dbmgtr.configDB.get_entry("BUFFER_PROFILE", "static_profile") == {
+            "pool": "ingress_lossless_pool", "size": "0", "headroom_type": "static"}
+        assert dbmgtr.configDB.get_entry("BUFFER_PROFILE", "egress_lossy_profile") == {
+            "pool": "egress_lossy_pool", "size": "0", "dynamic_th": "3"}
+        assert "bare_profile" not in dbmgtr.configDB.get_keys("BUFFER_PROFILE")
+
+    def test_dynamic_model_is_untouched(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.mod_entry("DEVICE_METADATA", "localhost", {"buffer_model": "dynamic"})
+
+        with mock.patch.object(dbmgtr.configDB, 'set_entry') as mock_set:
+            dbmgtr.migrate_headroom_type_outside_dynamic_model()
+
+        mock_set.assert_not_called()
+        assert dbmgtr.configDB.get_entry("BUFFER_PROFILE", "pg_lossless_profile")["headroom_type"] == "dynamic"
+
+    def test_running_again_changes_nothing(self):
+        dbmgtr = self.migrator()
+        assert dbmgtr.configDB.get_entry("BUFFER_PROFILE", "pg_lossless_profile")["headroom_type"] == "dynamic"
+
+        dbmgtr.migrate_headroom_type_outside_dynamic_model()
+        with mock.patch.object(dbmgtr.configDB, 'set_entry') as mock_set:
+            dbmgtr.migrate_headroom_type_outside_dynamic_model()
+
+        mock_set.assert_not_called()
+
+    def test_a_failed_write_is_logged_and_the_rest_continue(self):
+        dbmgtr = self.migrator()
+        real_set_entry = dbmgtr.configDB.set_entry
+
+        def set_entry(table, key, data):
+            if key == "bare_profile":
+                raise RuntimeError("redis is gone")
+            real_set_entry(table, key, data)
+
+        with mock.patch.object(dbmgtr.configDB, 'set_entry', side_effect=set_entry), \
+                mock.patch('db_migrator.log') as mock_log:
+            dbmgtr.migrate_headroom_type_outside_dynamic_model()
+
+        mock_log.log_error.assert_called_once_with(
+            "Failed to drop headroom_type from BUFFER_PROFILE|bare_profile: redis is gone")
+        assert "headroom_type" not in dbmgtr.configDB.get_entry("BUFFER_PROFILE", "pg_lossless_profile")
+
+    def test_wired_into_version_202605_01(self):
+        dbmgtr = self.migrator()
+        # Stub every migration, so ones added to the handler later cannot fail this test.
+        with contextlib.ExitStack() as stack:
+            stubs = {name: stack.enter_context(mock.patch.object(dbmgtr, name))
+                     for name in dir(dbmgtr) if name.startswith('migrate_')}
+            assert dbmgtr.version_202605_01() is None
+        stubs['migrate_headroom_type_outside_dynamic_model'].assert_called_once_with()
+
+
+class TestEmptyBgpAuthPasswordMigrator(object):
+    """
+    An empty BGP auth_password is dropped from the tables whose models refuse it.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    def migrator(self):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', 'empty_bgp_auth_password_input')
+        import db_migrator
+        dbmgtr = db_migrator.DBMigrator(None)
+        dbmgtr.load_yang_models = mock.Mock()
+        return dbmgtr
+
+    def test_empty_password_is_dropped_and_other_fields_are_kept(self):
+        dbmgtr = self.migrator()
+        assert dbmgtr.configDB.get_entry("BGP_NEIGHBOR", ("default", "10.0.0.1"))["auth_password"] == ""
+
+        with mock.patch('db_migrator.tables_refusing_empty_bgp_auth_password',
+                        return_value=['BGP_NEIGHBOR', 'BGP_PEER_GROUP']):
+            dbmgtr.migrate_empty_bgp_auth_password()
+
+        assert dbmgtr.configDB.get_entry("BGP_NEIGHBOR", ("default", "10.0.0.1")) == {"asn": "65001"}
+        assert dbmgtr.configDB.get_entry("BGP_NEIGHBOR", "10.0.0.3") == {"asn": "65002", "auth_password": "secret"}
+        assert dbmgtr.configDB.get_entry("BGP_PEER_GROUP", ("default", "PG")) == {"admin_status": "up"}
+        assert ("default", "PG2") not in dbmgtr.configDB.get_table("BGP_PEER_GROUP")
+
+    def test_empty_password_is_kept_when_the_models_accept_it(self):
+        dbmgtr = self.migrator()
+        with mock.patch('db_migrator.tables_refusing_empty_bgp_auth_password', return_value=['BGP_PEER_GROUP']):
+            dbmgtr.migrate_empty_bgp_auth_password()
+
+        assert dbmgtr.configDB.get_entry("BGP_NEIGHBOR", ("default", "10.0.0.1")) == \
+            {"asn": "65001", "auth_password": ""}
+        assert dbmgtr.configDB.get_entry("BGP_PEER_GROUP", ("default", "PG")) == {"admin_status": "up"}
+
+    def test_running_again_changes_nothing(self):
+        dbmgtr = self.migrator()
+        with mock.patch('db_migrator.tables_refusing_empty_bgp_auth_password',
+                        return_value=['BGP_NEIGHBOR', 'BGP_PEER_GROUP']):
+            dbmgtr.migrate_empty_bgp_auth_password()
+            with mock.patch.object(dbmgtr.configDB, 'set_entry') as mock_set:
+                dbmgtr.migrate_empty_bgp_auth_password()
+
+        mock_set.assert_not_called()
+        dbmgtr.load_yang_models.assert_called_once_with()
+
+    def test_wired_into_version_202605_01(self):
+        dbmgtr = self.migrator()
+        # Stub every migration, so ones added to the handler later cannot fail this test.
+        with contextlib.ExitStack() as stack:
+            stubs = {name: stack.enter_context(mock.patch.object(dbmgtr, name))
+                     for name in dir(dbmgtr) if name.startswith('migrate_')}
+            assert dbmgtr.version_202605_01() is None
+        stubs['migrate_empty_bgp_auth_password'].assert_called_once_with()
+
+
+class TestLoggerRequireManualRefreshMigrator(object):
+    """
+    require_manual_refresh is process state and is dropped from LOGGER rows.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    def migrator(self):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', 'logger_require_manual_refresh_input')
+        import db_migrator
+        with mock.patch.object(device_info, 'get_sonic_version_info', return_value={'asic_type': 'vs'}):
+            return db_migrator.DBMigrator(None)
+
+    def test_field_is_dropped_and_other_fields_are_kept(self):
+        dbmgtr = self.migrator()
+        dbmgtr.migrate_logger_require_manual_refresh()
+
+        logger = dbmgtr.configDB.get_table('LOGGER')
+        assert logger['xcvrd'] == {'LOGLEVEL': 'NOTICE'}
+        assert logger['orchagent'] == {'LOGLEVEL': 'INFO', 'LOGOUTPUT': 'SYSLOG'}
+        assert 'only_refresh' not in logger
+
+    def test_running_again_changes_nothing(self):
+        dbmgtr = self.migrator()
+        dbmgtr.migrate_logger_require_manual_refresh()
+        with mock.patch.object(dbmgtr.configDB, 'set_entry') as mock_set:
+            dbmgtr.migrate_logger_require_manual_refresh()
+        mock_set.assert_not_called()
+
+    def test_read_failure_is_logged_and_does_not_raise(self):
+        dbmgtr = self.migrator()
+        with mock.patch.object(dbmgtr.configDB, 'get_table', side_effect=RuntimeError('boom')), \
+                mock.patch.object(dbmgtr.configDB, 'set_entry') as mock_set, \
+                mock.patch('db_migrator.log') as mock_log:
+            dbmgtr.migrate_logger_require_manual_refresh()
+        mock_set.assert_not_called()
+        mock_log.log_error.assert_called_once()
+
+    def test_row_write_failure_does_not_stop_other_rows(self):
+        dbmgtr = self.migrator()
+        real_set = dbmgtr.configDB.set_entry
+
+        def set_entry(table, key, value):
+            if key == 'xcvrd':
+                raise RuntimeError('boom')
+            return real_set(table, key, value)
+
+        with mock.patch.object(dbmgtr.configDB, 'set_entry', side_effect=set_entry), \
+                mock.patch('db_migrator.log') as mock_log:
+            dbmgtr.migrate_logger_require_manual_refresh()
+        mock_log.log_error.assert_called_once()
+        logger = dbmgtr.configDB.get_table('LOGGER')
+        assert logger['xcvrd'] == {'LOGLEVEL': 'NOTICE', 'require_manual_refresh': 'true'}
+        assert 'only_refresh' not in logger
+
+    def test_wired_into_version_202605_01(self):
+        dbmgtr = self.migrator()
+        with contextlib.ExitStack() as stack:
+            stubs = {name: stack.enter_context(mock.patch.object(dbmgtr, name))
+                     for name in dir(dbmgtr) if name.startswith('migrate_')}
+            assert dbmgtr.version_202605_01() is None
+        stubs['migrate_logger_require_manual_refresh'].assert_called_once_with()
+
+
+class TestPortShaperBurstMigrator(object):
+    LIMIT = 2097151
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    def make_migrator(self, hwsku="NH-5010-F-O64", asic_type="broadcom"):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', 'empty-config-input')
+        import db_migrator
+        with mock.patch.object(device_info, "get_sonic_version_info", get_sonic_version_info_broadcom):
+            dbmgtr = db_migrator.DBMigrator(None)
+        dbmgtr.asic_type = asic_type
+        dbmgtr.hwsku = hwsku
+        return dbmgtr
+
+    def add_scheduler(self, dbmgtr, name, pbs, meter_type=None, port=None):
+        entry = {"cir": "1", "pir": "262500000", "pbs": str(pbs)}
+        if meter_type:
+            entry["meter_type"] = meter_type
+        dbmgtr.configDB.set_entry("SCHEDULER", name, entry)
+        if port:
+            dbmgtr.configDB.mod_entry("PORT_QOS_MAP", port, {"scheduler": name})
+
+    def pbs(self, dbmgtr, name):
+        return dbmgtr.configDB.get_entry("SCHEDULER", name).get("pbs")
+
+    @pytest.mark.parametrize("hwsku", ["NH-5010-F-O64", "NH-5210"])
+    @pytest.mark.parametrize("meter_type", [None, "bytes", "packets"])
+    def test_over_limit_port_burst_is_capped(self, hwsku, meter_type):
+        dbmgtr = self.make_migrator(hwsku)
+        self.add_scheduler(dbmgtr, "over", 2625000, meter_type, port="Ethernet0")
+        self.add_scheduler(dbmgtr, "at_limit", self.LIMIT, meter_type, port="Ethernet4")
+        dbmgtr.migrate_port_shaper_burst()
+        assert self.pbs(dbmgtr, "over") == str(self.LIMIT)
+        assert self.pbs(dbmgtr, "at_limit") == str(self.LIMIT)
+        # the other fields are left as they were
+        assert dbmgtr.configDB.get_entry("SCHEDULER", "over")["pir"] == "262500000"
+
+    def test_queue_bound_and_unbound_schedulers_left_alone(self):
+        dbmgtr = self.make_migrator()
+        self.add_scheduler(dbmgtr, "queue_only", 2625000)
+        dbmgtr.configDB.set_entry("QUEUE", "Ethernet0|3", {"scheduler": "queue_only"})
+        self.add_scheduler(dbmgtr, "unbound", 2625000)
+        dbmgtr.migrate_port_shaper_burst()
+        assert self.pbs(dbmgtr, "queue_only") == "2625000"
+        assert self.pbs(dbmgtr, "unbound") == "2625000"
+
+    @pytest.mark.parametrize("hwsku,asic_type", [("NH-4010-F", "broadcom"), ("NH-5010-F-O64", "mellanox"),
+                                                 ("unknown-sku", "broadcom")])
+    def test_other_asics_not_limited(self, hwsku, asic_type):
+        dbmgtr = self.make_migrator(hwsku, asic_type)
+        self.add_scheduler(dbmgtr, "over", 2625000, port="Ethernet0")
+        dbmgtr.migrate_port_shaper_burst()
+        assert self.pbs(dbmgtr, "over") == "2625000"
+
+    def test_missing_gcu_conf_not_limited(self):
+        dbmgtr = self.make_migrator()
+        self.add_scheduler(dbmgtr, "over", 2625000, port="Ethernet0")
+        with mock.patch("importlib.util.find_spec", return_value=None):
+            dbmgtr.migrate_port_shaper_burst()
+        assert self.pbs(dbmgtr, "over") == "2625000"
+
+    def test_is_idempotent(self):
+        dbmgtr = self.make_migrator()
+        self.add_scheduler(dbmgtr, "over", 2625000, port="Ethernet0")
+        dbmgtr.migrate_port_shaper_burst()
+        with mock.patch.object(dbmgtr.configDB, "mod_entry", wraps=dbmgtr.configDB.mod_entry) as mod_entry:
+            dbmgtr.migrate_port_shaper_burst()
+        mod_entry.assert_not_called()
+        assert self.pbs(dbmgtr, "over") == str(self.LIMIT)
+
+    def test_db_error_is_logged_not_raised(self):
+        dbmgtr = self.make_migrator()
+        import db_migrator
+        with mock.patch.object(dbmgtr.configDB, "get_table", side_effect=RuntimeError("redis down")), \
+             mock.patch.object(db_migrator.log, "log_error") as log_error:
+            dbmgtr.migrate_port_shaper_burst()
+        log_error.assert_called_once()
+
+    def test_wired_into_common_migration_ops(self):
+        dbmgtr = self.make_migrator()
+        import db_migrator
+
+        with patch_common_migration_ops_except(db_migrator, 'migrate_port_shaper_burst') as mock_migrate:
+            dbmgtr.common_migration_ops()
+
+        mock_migrate.assert_called_once()
+
+
+class TestSnmpVrfConflictsMigrator(object):
+    """
+    An SNMP agent or trap row whose VRF the models refuse is repaired or dropped.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    AGENTS = {
+        ("10.0.0.1", "161", "mgmt"), ("10.0.0.2", "161", "Vrf_gone"), ("10.0.0.3", "161", "Vrf_data"),
+        ("10.0.0.4", "", "default"), ("10.0.0.4", "161", "default"),
+    }
+
+    def migrator(self):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', 'snmp_vrf_conflicts_input')
+        import db_migrator
+        dbmgtr = db_migrator.DBMigrator(None)
+        dbmgtr.load_yang_models = mock.Mock()
+        return dbmgtr
+
+    def test_refused_rows_are_repaired_or_dropped_and_the_others_kept(self):
+        dbmgtr = self.migrator()
+        assert set(dbmgtr.configDB.get_table("SNMP_AGENT_ADDRESS_CONFIG")) == self.AGENTS
+
+        with mock.patch('db_migrator.models_refuse_snmp_vrf_conflicts', return_value=True), \
+                mock.patch('db_migrator.log') as mock_log:
+            dbmgtr.migrate_snmp_vrf_conflicts()
+
+        assert set(dbmgtr.configDB.get_table("SNMP_AGENT_ADDRESS_CONFIG")) == {
+            ("10.0.0.1", "161", "default"), ("10.0.0.3", "161", "Vrf_data"), ("10.0.0.4", "161", "default"),
+        }
+        traps = dbmgtr.configDB.get_table("SNMP_TRAP_CONFIG")
+        assert set(traps) == {"v2TrapDest", "v3TrapDest"}
+        assert traps["v2TrapDest"] == {"DestIp": "10.2.0.2", "DestPort": "162", "vrf": "None", "Community": "public"}
+        assert traps["v3TrapDest"]["vrf"] == "Vrf_data"
+        logged = " ".join(str(c) for c in mock_log.log_notice.call_args_list)
+        assert "SNMP_TRAP_CONFIG|v1TrapDest" in logged and "10.2.0.1" in logged
+        assert "secret" not in logged
+
+    def test_rows_are_kept_when_the_models_accept_them(self):
+        dbmgtr = self.migrator()
+        with mock.patch('db_migrator.models_refuse_snmp_vrf_conflicts', return_value=False):
+            dbmgtr.migrate_snmp_vrf_conflicts()
+
+        assert set(dbmgtr.configDB.get_table("SNMP_AGENT_ADDRESS_CONFIG")) == self.AGENTS
+        assert dbmgtr.configDB.get_entry("SNMP_TRAP_CONFIG", "v2TrapDest")["vrf"] == "mgmt"
+
+    def test_running_again_changes_nothing(self):
+        dbmgtr = self.migrator()
+        with mock.patch('db_migrator.models_refuse_snmp_vrf_conflicts', return_value=True):
+            dbmgtr.migrate_snmp_vrf_conflicts()
+            with mock.patch.object(dbmgtr.configDB, 'set_entry') as mock_set:
+                dbmgtr.migrate_snmp_vrf_conflicts()
+
+        mock_set.assert_not_called()
+        dbmgtr.load_yang_models.assert_called_once_with()
+
+    def test_mgmt_rows_are_kept_while_the_management_vrf_is_enabled(self):
+        dbmgtr = self.migrator()
+        dbmgtr.configDB.set_entry("MGMT_VRF_CONFIG", "vrf_global", {"mgmtVrfEnabled": "true"})
+
+        with mock.patch('db_migrator.models_refuse_snmp_vrf_conflicts', return_value=True):
+            dbmgtr.migrate_snmp_vrf_conflicts()
+
+        assert set(dbmgtr.configDB.get_table("SNMP_AGENT_ADDRESS_CONFIG")) == {
+            ("10.0.0.1", "161", "mgmt"), ("10.0.0.3", "161", "Vrf_data"), ("10.0.0.4", "161", "default"),
+        }
+        traps = dbmgtr.configDB.get_table("SNMP_TRAP_CONFIG")
+        assert set(traps) == {"v2TrapDest", "v3TrapDest"}
+        assert traps["v2TrapDest"]["vrf"] == "mgmt"
+
+    def test_a_moved_row_is_written_before_its_old_key_is_deleted(self):
+        dbmgtr = self.migrator()
+        with mock.patch('db_migrator.models_refuse_snmp_vrf_conflicts', return_value=True), \
+                mock.patch.object(dbmgtr.configDB, 'set_entry', wraps=dbmgtr.configDB.set_entry) as mock_set:
+            dbmgtr.migrate_snmp_vrf_conflicts()
+
+        calls = [c.args for c in mock_set.call_args_list]
+        written = calls.index(("SNMP_AGENT_ADDRESS_CONFIG", ("10.0.0.1", "161", "default"), {}))
+        deleted = calls.index(("SNMP_AGENT_ADDRESS_CONFIG", ("10.0.0.1", "161", "mgmt"), None))
+        assert written < deleted
+
+    def test_a_repair_whose_write_fails_is_not_logged_as_done(self):
+        dbmgtr = self.migrator()
+        set_entry = dbmgtr.configDB.set_entry
+
+        def fail_the_old_key(table, key, data):
+            if key == ("10.0.0.1", "161", "mgmt"):
+                raise RuntimeError("connection reset")
+            return set_entry(table, key, data)
+
+        with mock.patch('db_migrator.models_refuse_snmp_vrf_conflicts', return_value=True), \
+                mock.patch.object(dbmgtr.configDB, 'set_entry', side_effect=fail_the_old_key), \
+                mock.patch('db_migrator.log') as mock_log:
+            dbmgtr.migrate_snmp_vrf_conflicts()
+
+        agents = set(dbmgtr.configDB.get_table("SNMP_AGENT_ADDRESS_CONFIG"))
+        assert {("10.0.0.1", "161", "mgmt"), ("10.0.0.1", "161", "default")} <= agents
+        logged = [c.args[0] for c in mock_log.log_notice.call_args_list]
+        assert not any("10.0.0.1|161|mgmt" in line for line in logged)
+        assert "SNMP_AGENT_ADDRESS_CONFIG|10.0.0.2|161|Vrf_gone dropped: VRF Vrf_gone is not in the VRF table" \
+            in logged
+        mock_log.log_error.assert_called_once_with(
+            "Failed to update SNMP_AGENT_ADDRESS_CONFIG|10.0.0.1|161|mgmt: connection reset")
+
+    def test_wired_into_version_202605_01(self):
+        dbmgtr = self.migrator()
+        # Stub every migration, so ones added to the handler later cannot fail this test.
+        with contextlib.ExitStack() as stack:
+            stubs = {name: stack.enter_context(mock.patch.object(dbmgtr, name))
+                     for name in dir(dbmgtr) if name.startswith('migrate_')}
+            assert dbmgtr.version_202605_01() is None
+        stubs['migrate_snmp_vrf_conflicts'].assert_called_once_with()
+
+
+class TestPfcWdHwDetectionTimeMigrator(object):
+    HWSKU = "NH-4210-F-O256"
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    def make_platform(self, root, files):
+        """A platform directory holding the given {relative path: content}; the hwsku dir has a port_config.ini."""
+        files = dict(files)
+        files.setdefault(os.path.join(self.HWSKU, "port_config.ini"), "# name lanes\n")
+        for rel, content in files.items():
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        return str(root)
+
+    def make_migrator(self, asic_type="broadcom"):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', 'empty-config-input')
+        import db_migrator
+        with mock.patch.object(device_info, "get_sonic_version_info", get_sonic_version_info_broadcom):
+            dbmgtr = db_migrator.DBMigrator(None)
+        dbmgtr.asic_type = asic_type
+        dbmgtr.hwsku = self.HWSKU
+        return dbmgtr
+
+    def migrate(self, dbmgtr, platform_dir):
+        with mock.patch.object(device_info, "get_path_to_platform_dir", return_value=platform_dir):
+            dbmgtr.migrate_pfc_wd_hw_detection_time()
+
+    def add_pfc_wd(self, dbmgtr, port, detection_time):
+        dbmgtr.configDB.set_entry("PFC_WD", port, {"action": "drop", "detection_time": str(detection_time),
+                                                   "restoration_time": "400"})
+
+    def detection_time(self, dbmgtr, port):
+        return dbmgtr.configDB.get_entry("PFC_WD", port).get("detection_time")
+
+    @pytest.mark.parametrize("rel", ["th6/th6.yaml.j2", os.path.join(HWSKU, "chip_configuration.yaml.j2"),
+                                     os.path.join(HWSKU, "nh4005-32x800.yaml")])
+    def test_1401_to_1500_lowered_to_1400(self, tmp_path, rel):
+        platform = self.make_platform(tmp_path, {rel: "bcm_device:\n    0:\n        sai_pfc_dld_gran_auto_config: 1\n"})
+        dbmgtr = self.make_migrator()
+        times = {"Ethernet0": 1500, "Ethernet4": 1401, "Ethernet8": 1400, "Ethernet12": 200, "Ethernet16": 1501}
+        for port, detection_time in times.items():
+            self.add_pfc_wd(dbmgtr, port, detection_time)
+        dbmgtr.configDB.set_entry("PFC_WD", "GLOBAL", {"POLL_INTERVAL": "200"})
+        dbmgtr.configDB.set_entry("PFC_WD", "Ethernet20", {"action": "drop", "detection_time": "n/a"})
+        self.migrate(dbmgtr, platform)
+        assert self.detection_time(dbmgtr, "Ethernet0") == "1400"
+        assert self.detection_time(dbmgtr, "Ethernet4") == "1400"
+        # at the limit, below it, never accepted by the hardware watchdog, or malformed: left as they were
+        assert self.detection_time(dbmgtr, "Ethernet8") == "1400"
+        assert self.detection_time(dbmgtr, "Ethernet12") == "200"
+        assert self.detection_time(dbmgtr, "Ethernet16") == "1501"
+        assert self.detection_time(dbmgtr, "Ethernet20") == "n/a"
+        assert dbmgtr.configDB.get_entry("PFC_WD", "Ethernet0")["restoration_time"] == "400"
+        assert dbmgtr.configDB.get_entry("PFC_WD", "GLOBAL") == {"POLL_INTERVAL": "200"}
+
+    def test_detection_time_read_as_orchagent(self, tmp_path):
+        """A leading 0 is octal and 0x hex, as orchagent reads the row."""
+        platform = self.make_platform(tmp_path, {"th6/th6.yaml.j2": "sai_pfc_dld_gran_auto_config: 1\n"})
+        dbmgtr = self.make_migrator()
+        # 1500 in octal and in hex, then 1024 (octal), which the hardware programs, and 1500 with a
+        # trailing space, which orchagent does not read as a number
+        times = {"Ethernet0": "02734", "Ethernet4": "0x5dc", "Ethernet8": "02000", "Ethernet12": "1500 "}
+        for port, detection_time in times.items():
+            self.add_pfc_wd(dbmgtr, port, detection_time)
+        self.migrate(dbmgtr, platform)
+        assert self.detection_time(dbmgtr, "Ethernet0") == "1400"
+        assert self.detection_time(dbmgtr, "Ethernet4") == "1400"
+        assert self.detection_time(dbmgtr, "Ethernet8") == "02000"
+        assert self.detection_time(dbmgtr, "Ethernet12") == "1500 "
+
+    @pytest.mark.parametrize("files", [
+        {"th6/th6.yaml.j2": "sai_pfc_dld_gran_auto_config: 0\n"},
+        {"th6/th6.yaml.j2": "sai_pfc_dldr_recovery_mode_pfc_state: 1\n"},
+        # hardware PFC deadlock detection off: the software watchdog keeps 1401-1500
+        {"th6/th6.yaml.j2": "sai_pfc_dld_gran_auto_config: 1\nsai_pfc_dldr_capability: 0\n"},
+        # another hwsku's config is not this switch's
+        {"NH-4210-F-P128/port_config.ini": "", "NH-4210-F-P128/p128.yaml": "sai_pfc_dld_gran_auto_config: 1\n"},
+        # not a SAI config file
+        {"th6/notes.txt": "sai_pfc_dld_gran_auto_config: 1\n"},
+    ])
+    def test_other_sai_configs_not_lowered(self, tmp_path, files):
+        platform = self.make_platform(tmp_path, files)
+        dbmgtr = self.make_migrator()
+        self.add_pfc_wd(dbmgtr, "Ethernet0", 1500)
+        self.migrate(dbmgtr, platform)
+        assert self.detection_time(dbmgtr, "Ethernet0") == "1500"
+
+    def test_other_asic_types_not_lowered(self, tmp_path):
+        platform = self.make_platform(tmp_path, {"th6/th6.yaml.j2": "sai_pfc_dld_gran_auto_config: 1\n"})
+        dbmgtr = self.make_migrator(asic_type="mellanox")
+        self.add_pfc_wd(dbmgtr, "Ethernet0", 1500)
+        self.migrate(dbmgtr, platform)
+        assert self.detection_time(dbmgtr, "Ethernet0") == "1500"
+
+    def test_missing_platform_dir_not_lowered(self):
+        dbmgtr = self.make_migrator()
+        self.add_pfc_wd(dbmgtr, "Ethernet0", 1500)
+        with mock.patch.object(device_info, "get_path_to_platform_dir", side_effect=OSError("no platform dir")):
+            dbmgtr.migrate_pfc_wd_hw_detection_time()
+        assert self.detection_time(dbmgtr, "Ethernet0") == "1500"
+
+    def test_is_idempotent_and_logs_once(self, tmp_path):
+        platform = self.make_platform(tmp_path, {"th6/th6.yaml.j2": "sai_pfc_dld_gran_auto_config: 1\n"})
+        dbmgtr = self.make_migrator()
+        self.add_pfc_wd(dbmgtr, "Ethernet0", 1500)
+        self.add_pfc_wd(dbmgtr, "Ethernet4", 1450)
+        import db_migrator
+        with mock.patch.object(db_migrator.log, "log_warning") as log_warning:
+            self.migrate(dbmgtr, platform)
+        log_warning.assert_called_once_with(
+            "PFC_WD detection_time set to 1400 ms on Ethernet0 (was 1500 ms), Ethernet4 (was 1450 ms): with PFC DLD "
+            "auto granularity the hardware watchdog counts at most 15 ticks of 100 ms, which 1400 ms already "
+            "programs; run 'config save' to keep it")
+        with mock.patch.object(dbmgtr.configDB, "mod_entry", wraps=dbmgtr.configDB.mod_entry) as mod_entry:
+            self.migrate(dbmgtr, platform)
+        mod_entry.assert_not_called()
+        assert self.detection_time(dbmgtr, "Ethernet0") == "1400"
+        assert self.detection_time(dbmgtr, "Ethernet4") == "1400"
+
+    def test_db_error_is_logged_not_raised(self, tmp_path):
+        platform = self.make_platform(tmp_path, {"th6/th6.yaml.j2": "sai_pfc_dld_gran_auto_config: 1\n"})
+        dbmgtr = self.make_migrator()
+        import db_migrator
+        with mock.patch.object(dbmgtr.configDB, "get_table", side_effect=RuntimeError("redis down")), \
+             mock.patch.object(db_migrator.log, "log_error") as log_error:
+            self.migrate(dbmgtr, platform)
+        log_error.assert_called_once()
+
+    def test_wired_into_common_migration_ops(self):
+        dbmgtr = self.make_migrator()
+        import db_migrator
+
+        with patch_common_migration_ops_except(db_migrator, 'migrate_pfc_wd_hw_detection_time') as mock_migrate:
+            dbmgtr.common_migration_ops()
+
+        mock_migrate.assert_called_once()
+
+
+class TestLoadYangModels(object):
+    """
+    The YANG models load once per DBMigrator, and the migrations share the result.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    def migrator(self):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', 'snmp_vrf_conflicts_input')
+        import db_migrator
+        return db_migrator.DBMigrator(None)
+
+    def test_the_models_load_once(self):
+        dbmgtr = self.migrator()
+        fake = mock.Mock()
+        with mock.patch.dict(sys.modules, {'sonic_yang': fake}):
+            first = dbmgtr.load_yang_models()
+            assert dbmgtr.load_yang_models() is first
+
+        assert first is fake.SonicYang.return_value
+        fake.SonicYang.assert_called_once()
+        first.loadYangModel.assert_called_once_with()
+
+    def test_a_failed_load_is_not_retried(self):
+        dbmgtr = self.migrator()
+        fake = mock.Mock()
+        fake.SonicYang.side_effect = RuntimeError("bad model")
+        with mock.patch.dict(sys.modules, {'sonic_yang': fake}), mock.patch('db_migrator.log') as mock_log:
+            assert dbmgtr.load_yang_models() is None
+            assert dbmgtr.load_yang_models() is None
+
+        fake.SonicYang.assert_called_once()
+        mock_log.log_error.assert_called_once_with("Failed to load the YANG models: bad model")
+
+    def test_each_migrator_loads_its_own(self):
+        fake = mock.Mock()
+        fake.SonicYang.side_effect = lambda path: mock.Mock()
+        with mock.patch.dict(sys.modules, {'sonic_yang': fake}):
+            assert self.migrator().load_yang_models() is not self.migrator().load_yang_models()
+
+
+class TestMalformedPrefixMasklengthRangeMigrator(object):
+    """
+    A PREFIX row whose masklength_range the models refuse is dropped.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    KEPT = [
+        ("PL_S3_LO_V4", "20", "10.2.0.0/16", "16..24"),
+        ("PL_S3_LO_V4", "30", "10.3.0.0/16", "exact"),
+        ("PL_V6", "2001:db8::/32", "48..64"),
+    ]
+    REFUSED = [
+        ("PL_S3_LO_V4", "10", "10.8.13.1/32", ""),
+        ("PL_S3_LO_V4", "10.0.0.0/8", "24..8"),
+    ]
+
+    def migrator(self):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', 'malformed_prefix_masklength_range_input')
+        import db_migrator
+        dbmgtr = db_migrator.DBMigrator(None)
+        dbmgtr.load_yang_models = mock.Mock()
+        return dbmgtr
+
+    def test_refused_rows_are_dropped_and_the_others_kept(self):
+        dbmgtr = self.migrator()
+        assert set(dbmgtr.configDB.get_table("PREFIX")) == set(self.KEPT + self.REFUSED)
+
+        with mock.patch('db_migrator.models_refuse_malformed_masklength_range', return_value=True):
+            dbmgtr.migrate_malformed_prefix_masklength_range()
+
+        assert set(dbmgtr.configDB.get_table("PREFIX")) == set(self.KEPT)
+        assert dbmgtr.configDB.get_entry("PREFIX_SET", "PL_S3_LO_V4") == {"mode": "IPv4"}
+
+    def test_rows_are_kept_when_the_models_accept_them(self):
+        dbmgtr = self.migrator()
+        with mock.patch('db_migrator.models_refuse_malformed_masklength_range', return_value=False):
+            dbmgtr.migrate_malformed_prefix_masklength_range()
+
+        assert set(dbmgtr.configDB.get_table("PREFIX")) == set(self.KEPT + self.REFUSED)
+
+    def test_running_again_changes_nothing(self):
+        dbmgtr = self.migrator()
+        with mock.patch('db_migrator.models_refuse_malformed_masklength_range', return_value=True):
+            dbmgtr.migrate_malformed_prefix_masklength_range()
+            with mock.patch.object(dbmgtr.configDB, 'set_entry') as mock_set:
+                dbmgtr.migrate_malformed_prefix_masklength_range()
+
+        mock_set.assert_not_called()
+        dbmgtr.load_yang_models.assert_called_once_with()
+
+    def test_wired_into_version_202605_01(self):
+        dbmgtr = self.migrator()
+        # Stub every migration, so ones added to the handler later cannot fail this test.
+        with contextlib.ExitStack() as stack:
+            stubs = {name: stack.enter_context(mock.patch.object(dbmgtr, name))
+                     for name in dir(dbmgtr) if name.startswith('migrate_')}
+            assert dbmgtr.version_202605_01() is None
+        stubs['migrate_malformed_prefix_masklength_range'].assert_called_once_with()
+
+
+class TestSubInterfaceIpv6UseLinkLocalOnlyMigrator(object):
+    """
+    ipv6_use_link_local_only of a VLAN sub-interface moves from INTERFACE /
+    PORTCHANNEL_INTERFACE to VLAN_SUB_INTERFACE.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    def migrator(self):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', 'sub_interface_ipv6_use_link_local_only_input')
+        import db_migrator
+        with mock.patch.object(device_info, 'get_sonic_version_info', return_value={'asic_type': 'vs'}):
+            dbmgtr = db_migrator.DBMigrator(None)
+        dbmgtr.yang_models_have_sub_interface_link_local = mock.Mock(return_value=True)
+        return dbmgtr
+
+    def expected(self):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+            mock_db_path, 'config_db', 'sub_interface_ipv6_use_link_local_only_expected')
+        expected_db = Db()
+        return expected_db.cfgdb
+
+    def check(self, result):
+        expected = self.expected()
+        for table in ('INTERFACE', 'PORTCHANNEL_INTERFACE', 'VLAN_SUB_INTERFACE', 'VLAN_INTERFACE', 'PORT',
+                      'PORTCHANNEL'):
+            diff = DeepDiff(result.get_table(table), expected.get_table(table), ignore_order=True)
+            assert not diff, table
+
+    def test_field_moves_to_vlan_sub_interface(self):
+        dbmgtr = self.migrator()
+        dbmgtr.migrate_sub_interface_ipv6_use_link_local_only()
+
+        self.check(dbmgtr.configDB)
+        # Only the field was in these rows, so the rows are gone.
+        assert dbmgtr.configDB.get_entry('INTERFACE', 'Ethernet0.10') == {}
+        assert dbmgtr.configDB.get_entry('PORTCHANNEL_INTERFACE', 'PortChannel1.10') == {}
+        # Another field was there, so the row stays without the moved one.
+        assert dbmgtr.configDB.get_entry('INTERFACE', 'Ethernet0.20') == {'vrf_name': 'Vrf1'}
+        # VLAN_SUB_INTERFACE already set it: its value is kept.
+        assert dbmgtr.configDB.get_entry('VLAN_SUB_INTERFACE', 'Ethernet0.30')['ipv6_use_link_local_only'] == 'disable'
+        # A sub-interface row without fields still counts as configured.
+        assert dbmgtr.configDB.get_entry('VLAN_SUB_INTERFACE', 'Ethernet0.50') == {'ipv6_use_link_local_only': 'enable'}
+        # The sub-interface is not configured: nothing creates it.
+        assert dbmgtr.configDB.get_entry('VLAN_SUB_INTERFACE', 'Ethernet0.40') == {}
+        assert dbmgtr.configDB.get_entry('INTERFACE', 'Ethernet0.40') == {}
+        # The old row holds other fields, so it configures the sub-interface: the row is created.
+        assert dbmgtr.configDB.get_entry('VLAN_SUB_INTERFACE', 'Ethernet0.41') == {
+            'ipv6_use_link_local_only': 'enable', 'vrf_name': 'Vrf1'}
+        assert dbmgtr.configDB.get_entry('INTERFACE', 'Ethernet0.41') == {'vrf_name': 'Vrf1'}
+        # ... even when none of them is modelled there.
+        assert dbmgtr.configDB.get_entry('VLAN_SUB_INTERFACE', 'Ethernet0.42') == {'ipv6_use_link_local_only': 'enable'}
+        assert dbmgtr.configDB.get_entry('INTERFACE', 'Ethernet0.42') == {'mpls': 'enable'}
+        # Only address rows configure it: the moved field creates its row.
+        assert dbmgtr.configDB.get_entry('VLAN_SUB_INTERFACE', 'Ethernet0.60') == {'ipv6_use_link_local_only': 'enable'}
+        assert dbmgtr.configDB.get_entry('INTERFACE', 'Ethernet0.60') == {}
+        # The old table has an address row for it, so the old row stays.
+        assert dbmgtr.configDB.get_keys('INTERFACE').count('Ethernet0.70') == 1
+        # No row, but address rows: the row is created with the old row's modelled fields.
+        assert dbmgtr.configDB.get_entry('VLAN_SUB_INTERFACE', 'Ethernet0.80') == {
+            'ipv6_use_link_local_only': 'enable', 'vrf_name': 'Vrf1'}
+        # ... each of them, and the old row keeps them all.
+        modelled = {'admin_status': 'up', 'vnet_name': 'Vnet1', 'loopback_action': 'drop', 'vlan': '81'}
+        assert dbmgtr.configDB.get_entry('VLAN_SUB_INTERFACE', 'Ethernet0.81') == dict(
+            modelled, ipv6_use_link_local_only='enable')
+        assert dbmgtr.configDB.get_entry('INTERFACE', 'Ethernet0.81') == modelled
+        assert dbmgtr.configDB.get_entry('VLAN_SUB_INTERFACE', 'Ethernet0.90') == {'ipv6_use_link_local_only': 'enable'}
+        # A value the model refuses is dropped.
+        assert dbmgtr.configDB.get_entry('VLAN_SUB_INTERFACE', 'Ethernet0.91') == {'admin_status': 'up'}
+        assert dbmgtr.configDB.get_entry('INTERFACE', 'Ethernet0.91') == {}
+        # ... but a missing row is still created, and only modelled fields go there.
+        assert dbmgtr.configDB.get_keys('VLAN_SUB_INTERFACE').count('Ethernet0.92') == 1
+        assert dbmgtr.configDB.get_entry('VLAN_SUB_INTERFACE', 'Ethernet0.94') == {'ipv6_use_link_local_only': 'enable'}
+        # The value moved from INTERFACE wins over a second copy in PORTCHANNEL_INTERFACE.
+        assert dbmgtr.configDB.get_entry('PORTCHANNEL_INTERFACE', 'Ethernet0.10') == {}
+        assert dbmgtr.configDB.get_entry('VLAN_SUB_INTERFACE', 'Ethernet0.10')['ipv6_use_link_local_only'] == 'enable'
+        assert dbmgtr.configDB.get_entry('PORTCHANNEL_INTERFACE', 'Ethernet0.95') == {}
+        assert dbmgtr.configDB.get_entry('VLAN_SUB_INTERFACE', 'Ethernet0.95') == {'ipv6_use_link_local_only': 'enable'}
+        # A short name moves the same way.
+        assert dbmgtr.configDB.get_entry('VLAN_SUB_INTERFACE', 'Eth4.60')['ipv6_use_link_local_only'] == 'enable'
+
+    def test_running_again_changes_nothing(self):
+        dbmgtr = self.migrator()
+        dbmgtr.migrate_sub_interface_ipv6_use_link_local_only()
+        with mock.patch.object(dbmgtr.configDB, 'set_entry') as mock_set, \
+                mock.patch.object(dbmgtr.configDB, 'mod_entry') as mock_mod:
+            dbmgtr.migrate_sub_interface_ipv6_use_link_local_only()
+
+        mock_set.assert_not_called()
+        mock_mod.assert_not_called()
+        self.check(dbmgtr.configDB)
+        # Nothing to move: the models are not loaded.
+        dbmgtr.yang_models_have_sub_interface_link_local.assert_called_once_with()
+
+    def test_nothing_written_without_the_model_leaf(self):
+        dbmgtr = self.migrator()
+        dbmgtr.yang_models_have_sub_interface_link_local.return_value = False
+        with mock.patch.object(dbmgtr.configDB, 'set_entry') as mock_set, \
+                mock.patch.object(dbmgtr.configDB, 'mod_entry') as mock_mod:
+            dbmgtr.migrate_sub_interface_ipv6_use_link_local_only()
+
+        mock_set.assert_not_called()
+        mock_mod.assert_not_called()
+
+    @pytest.mark.parametrize('leaves,loaded,expected', [
+        (('name', 'admin_status', 'ipv6_use_link_local_only'), True, True),
+        (('name', 'admin_status'), True, False),
+        # The models load but have no VLAN_SUB_INTERFACE table.
+        (None, True, False),
+        ((), False, False),
+    ])
+    def test_model_gate(self, leaves, loaded, expected):
+        def node(keyword, name, children=()):
+            n = mock.Mock()
+            n.keyword.return_value = keyword
+            n.name.return_value = name
+            n.children.return_value = list(children)
+            return n
+
+        dbmgtr = self.migrator()
+        del dbmgtr.yang_models_have_sub_interface_link_local
+        sy = mock.Mock()
+        sy.confDbYangMap = {} if leaves is None else {'VLAN_SUB_INTERFACE': {'container': node(
+            'container', 'VLAN_SUB_INTERFACE', [
+                node('list', 'VLAN_SUB_INTERFACE_LIST', [node('leaf', leaf) for leaf in leaves])])}}
+        dbmgtr.load_yang_models = mock.Mock(return_value=sy if loaded else None)
+        assert dbmgtr.yang_models_have_sub_interface_link_local() is expected
+
+    def test_model_gate_unexpected_shape_is_false(self):
+        dbmgtr = self.migrator()
+        del dbmgtr.yang_models_have_sub_interface_link_local
+        sy = mock.Mock()
+        sy.confDbYangMap = {'VLAN_SUB_INTERFACE': {}}
+        dbmgtr.load_yang_models = mock.Mock(return_value=sy)
+        import db_migrator
+        with mock.patch.object(db_migrator.log, 'log_error') as log_error:
+            assert dbmgtr.yang_models_have_sub_interface_link_local() is False
+        log_error.assert_called_once()
+
+    def test_new_row_written_before_old_row(self):
+        # Writing the old row first would lose the field outright if the new write then failed.
+        dbmgtr = self.migrator()
+        manager = mock.Mock()
+        manager.attach_mock(mock.Mock(wraps=dbmgtr.configDB.set_entry), 'set_entry')
+        manager.attach_mock(mock.Mock(wraps=dbmgtr.configDB.mod_entry), 'mod_entry')
+        with mock.patch.object(dbmgtr.configDB, 'set_entry', manager.set_entry), \
+                mock.patch.object(dbmgtr.configDB, 'mod_entry', manager.mod_entry):
+            dbmgtr.migrate_sub_interface_ipv6_use_link_local_only()
+
+        writes = [(table, key) for _, (table, key, _), _ in manager.mock_calls]
+        # Moved to an existing row, and created a row before deleting the old one.
+        for key in ('Ethernet0.20', 'Ethernet0.60'):
+            assert writes.index(('VLAN_SUB_INTERFACE', key)) < writes.index(('INTERFACE', key))
+        self.check(dbmgtr.configDB)
+
+    def test_read_error_is_logged_not_raised(self):
+        dbmgtr = self.migrator()
+        import db_migrator
+        with mock.patch.object(dbmgtr.configDB, 'get_table', side_effect=RuntimeError('redis down')), \
+                mock.patch.object(dbmgtr.configDB, 'set_entry') as mock_set, \
+                mock.patch.object(db_migrator.log, 'log_error') as log_error:
+            dbmgtr.migrate_sub_interface_ipv6_use_link_local_only()
+
+        log_error.assert_called_once()
+        mock_set.assert_not_called()
+
+    def test_write_error_is_logged_and_other_rows_still_move(self):
+        dbmgtr = self.migrator()
+        import db_migrator
+        set_entry = dbmgtr.configDB.set_entry
+
+        def failing_set_entry(table, key, data):
+            if (table, key) == ('INTERFACE', 'Ethernet0.20'):
+                raise RuntimeError('redis down')
+            return set_entry(table, key, data)
+
+        with mock.patch.object(dbmgtr.configDB, 'set_entry', side_effect=failing_set_entry), \
+                mock.patch.object(db_migrator.log, 'log_error') as log_error:
+            dbmgtr.migrate_sub_interface_ipv6_use_link_local_only()
+
+        log_error.assert_called_once()
+        # The failed row keeps the field, which the next boot drops as VLAN_SUB_INTERFACE now sets it.
+        assert dbmgtr.configDB.get_entry('INTERFACE', 'Ethernet0.20') == {
+            'ipv6_use_link_local_only': 'enable', 'vrf_name': 'Vrf1'}
+        # The other rows still moved.
+        assert dbmgtr.configDB.get_entry('INTERFACE', 'Ethernet0.30') == {}
+        assert dbmgtr.configDB.get_entry('INTERFACE', 'Ethernet0.81') == {
+            'admin_status': 'up', 'vnet_name': 'Vnet1', 'loopback_action': 'drop', 'vlan': '81'}
+        assert dbmgtr.configDB.get_entry('VLAN_SUB_INTERFACE', 'PortChannel1.10')['ipv6_use_link_local_only'] == 'enable'
+        assert dbmgtr.configDB.get_entry('PORTCHANNEL_INTERFACE', 'PortChannel1.10') == {}
+
+        # The next run finishes the failed row.
+        dbmgtr.migrate_sub_interface_ipv6_use_link_local_only()
+        self.check(dbmgtr.configDB)
+
+    def test_wired_into_version_202605_01(self):
+        dbmgtr = self.migrator()
+        # Stub every migration, so ones added to the handler later cannot fail this test.
+        with contextlib.ExitStack() as stack:
+            stubs = {name: stack.enter_context(mock.patch.object(dbmgtr, name))
+                     for name in dir(dbmgtr) if name.startswith('migrate_')}
+            manager = mock.Mock()
+            for name, stub in stubs.items():
+                manager.attach_mock(stub, name)
+            assert dbmgtr.version_202605_01() is None
+        stubs['migrate_sub_interface_ipv6_use_link_local_only'].assert_called_once_with()
+        # The repair does not take an old INTERFACE row as naming the sub-interface, so a reference to one
+        # that has only that row would be dropped if the repair ran before the row moved.
+        order = [name for name, _, _ in manager.mock_calls]
+        assert order.index('migrate_sub_interface_ipv6_use_link_local_only') < order.index(
+            'migrate_dangling_interface_references')
+
+
+class TestBannerLoginDefaultMigrator(object):
+    """
+    A login banner that is exactly "Debian GNU/Linux <N>" gets this image's
+    init_cfg login; any other text is kept.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        dbconnector.dedicated_dbs['CONFIG_DB'] = None
+
+    def migrator(self, login=None):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', 'empty-config-input')
+        import db_migrator
+        with mock.patch.object(device_info, "get_sonic_version_info", get_sonic_version_info_broadcom):
+            dbmgtr = db_migrator.DBMigrator(None)
+        if login is not None:
+            dbmgtr.configDB.set_entry("BANNER_MESSAGE", "global", {"state": "enabled", "login": login})
+        return dbmgtr
+
+    @staticmethod
+    def init_cfg(tmp_path, init_db):
+        """Point db_migrator at an init_cfg holding init_db."""
+        import db_migrator
+        path = tmp_path / "init_cfg.json"
+        path.write_text(json.dumps(init_db))
+        return mock.patch.object(db_migrator, 'INIT_CFG_FILE', str(path))
+
+    @staticmethod
+    def init_cfg_login(tmp_path, login):
+        return TestBannerLoginDefaultMigrator.init_cfg(
+            tmp_path, {"BANNER_MESSAGE": {"global": {"state": "disabled", "login": login}}})
+
+    @pytest.mark.parametrize("login", ["Debian GNU/Linux 11", "Debian GNU/Linux 12"])
+    def test_default_login_gets_this_image_default(self, tmp_path, login):
+        dbmgtr = self.migrator(login)
+
+        with self.init_cfg_login(tmp_path, "Debian GNU/Linux 13"):
+            dbmgtr.migrate_banner_login_default()
+
+        assert dbmgtr.configDB.get_entry("BANNER_MESSAGE", "global") == \
+            {"state": "enabled", "login": "Debian GNU/Linux 13"}
+
+    @pytest.mark.parametrize("login", [
+        "Authorized access only",
+        "",
+        "Debian GNU/Linux 11 - authorized access only",
+        "Welcome to Debian GNU/Linux 11",
+        "Debian GNU/Linux 11\\n",
+    ], ids=["custom", "empty", "default-with-suffix", "default-with-prefix", "default-with-newline"])
+    def test_other_text_is_kept(self, tmp_path, login):
+        dbmgtr = self.migrator(login)
+
+        with self.init_cfg_login(tmp_path, "Debian GNU/Linux 13"):
+            dbmgtr.migrate_banner_login_default()
+
+        assert dbmgtr.configDB.get_entry("BANNER_MESSAGE", "global")["login"] == login
+
+    def test_running_again_changes_nothing(self, tmp_path):
+        dbmgtr = self.migrator("Debian GNU/Linux 11")
+
+        with self.init_cfg_login(tmp_path, "Debian GNU/Linux 13"):
+            dbmgtr.migrate_banner_login_default()
+            with mock.patch.object(dbmgtr.configDB, 'mod_entry') as mock_mod:
+                dbmgtr.migrate_banner_login_default()
+
+        mock_mod.assert_not_called()
+
+    def test_no_banner_row_is_left_alone(self, tmp_path):
+        dbmgtr = self.migrator()
+
+        with self.init_cfg_login(tmp_path, "Debian GNU/Linux 13"):
+            dbmgtr.migrate_banner_login_default()
+
+        assert dbmgtr.configDB.get_entry("BANNER_MESSAGE", "global") == {}
+
+    @pytest.mark.parametrize("init_db", [{}, {"BANNER_MESSAGE": {"global": {"state": "disabled"}}}],
+                             ids=["no-banner-table", "no-login"])
+    def test_login_is_kept_without_an_init_cfg_login(self, tmp_path, init_db):
+        dbmgtr = self.migrator("Debian GNU/Linux 11")
+
+        with self.init_cfg(tmp_path, init_db):
+            dbmgtr.migrate_banner_login_default()
+
+        assert dbmgtr.configDB.get_entry("BANNER_MESSAGE", "global")["login"] == "Debian GNU/Linux 11"
+
+    def test_login_is_kept_without_an_init_cfg_file(self, tmp_path):
+        import db_migrator
+        dbmgtr = self.migrator("Debian GNU/Linux 11")
+
+        with mock.patch.object(db_migrator, 'INIT_CFG_FILE', str(tmp_path / "missing.json")):
+            dbmgtr.migrate_banner_login_default()
+
+        assert dbmgtr.configDB.get_entry("BANNER_MESSAGE", "global")["login"] == "Debian GNU/Linux 11"
+
+    def test_custom_init_cfg_login_is_not_applied(self, tmp_path):
+        dbmgtr = self.migrator("Debian GNU/Linux 11")
+
+        with self.init_cfg_login(tmp_path, "Authorized access only"):
+            dbmgtr.migrate_banner_login_default()
+
+        assert dbmgtr.configDB.get_entry("BANNER_MESSAGE", "global")["login"] == "Debian GNU/Linux 11"
+
+    def test_wired_into_version_202605_01(self):
+        dbmgtr = self.migrator()
+        # Stub every migration, so ones added to the handler later cannot fail this test.
+        with contextlib.ExitStack() as stack:
+            stubs = {name: stack.enter_context(mock.patch.object(dbmgtr, name))
+                     for name in dir(dbmgtr) if name.startswith('migrate_')}
+            assert dbmgtr.version_202605_01() is None
+        stubs['migrate_banner_login_default'].assert_called_once_with()
+>>>>>>> faa04c53 (NOS-24075: [db_migrator] give upgraded switches the init_cfg default login banner (#1443))
