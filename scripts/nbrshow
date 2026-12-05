@@ -119,8 +119,8 @@ class NbrBase(object):
                         # default VLAN 1, which is not present in the system
                         continue
                 except Exception:
-                    vlan_id = fdb["bvid"]
                     print("Failed to get Vlan id for bvid {}\n".format(fdb["bvid"]))
+                    continue
             self.bridge_mac_list.append((int(vlan_id),) + (fdb["mac"],) + (if_name,))
 
         return

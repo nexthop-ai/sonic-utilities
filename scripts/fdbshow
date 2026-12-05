@@ -224,8 +224,9 @@ class FdbShow(object):
                             # which are linked to default Vlan(caused by untagged traffic)
                             continue
                     except Exception:
-                        vlan_id = bvid
+                        bvid_tlb[bvid] = None
                         print("Failed to get Vlan id for bvid {}\n".format(bvid))
+                        continue
 
             if vlan_id is not None:
                 self.bridge_mac_list.append((int(vlan_id),) + (fdb["mac"],) + (if_name,) + (fdb_type,))

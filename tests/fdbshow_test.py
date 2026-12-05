@@ -4,7 +4,6 @@ import pytest
 
 import show.main as show
 from .utils import get_result_and_return_code
-import subprocess
 
 root_path = os.path.dirname(os.path.abspath(__file__))
 modules_path = os.path.dirname(root_path)
@@ -496,26 +495,27 @@ class TestFdbshow():
         assert return_code == 0
         assert result == show_mac_no_results_output
 
-    def test_show_fetch_except(self):
+    def test_show_mac_bvid_without_vlan(self):
         self.set_mock_variant("5")
+        # Two MACs on a bvid whose VLAN object has no VLAN ID: both are left out,
+        # and the failed lookup is reported once.
+        skipped_macs = ("66:55:44:33:22:11", "66:55:44:33:22:12")
 
         result = self.runner.invoke(show.cli.commands["mac"], [])
         print(result.exit_code)
         print(result.output)
-        assert result.exit_code == 1
-        assert "Failed to get Vlan id for bvid oid:0x260000000007c7" in result.output
+        assert result.exit_code == 0
+        assert not any(mac in result.output for mac in skipped_macs)
+        assert result.output.count("Failed to get Vlan id for bvid") == 1
+        assert result.output.endswith(show_mac_output_with_def_vlan)
 
-        try:
-            output = subprocess.check_output(
-                'fdbshow', stderr=subprocess.STDOUT, shell=True, text=True)
-        except subprocess.CalledProcessError as e:
-            return_code = e.returncode
-            output = e.output
-
+        return_code, result = get_result_and_return_code(['fdbshow'])
         print("return_code: {}".format(return_code))
-        print("result = {}".format(output))
-        assert return_code == 1
-        assert "Failed to get Vlan id for bvid oid:0x260000000007c7" in output
+        print("result = {}".format(result))
+        assert return_code == 0
+        assert not any(mac in result for mac in skipped_macs)
+        assert result.count("Failed to get Vlan id for bvid") == 1
+        assert result.endswith(show_mac_output_with_def_vlan)
 
     def test_show_mac_invalid_namespace(self):
         self.set_mock_variant("1")
