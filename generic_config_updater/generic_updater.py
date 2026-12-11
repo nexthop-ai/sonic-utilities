@@ -18,6 +18,15 @@ from utilities_common import port_mirror
 CHECKPOINTS_DIR = "/etc/sonic/checkpoints"
 CHECKPOINT_EXT = ".cp.json"
 
+# How many operations each drift line prints. The difference is classified in full first, so
+# this decides only how much of each group is printed; the line says how many it left out.
+MAX_LOGGED_DIFFS = 20
+
+# ConfigDB addresses a table, a row within it, and a field within that row. A patch may reach
+# deeper, into an element of a leaf-list, but a difference cannot be compared against it there:
+# the diff reports list elements by index, and two edits to one list shift the later indices.
+CONFIGDB_PATH_DEPTH = 3
+
 
 def extract_scope(path):
     if not path:
@@ -50,6 +59,111 @@ def get_cmd_output(cmd):
     return proc.communicate()[0], proc.returncode
 
 
+<<<<<<< HEAD
+=======
+def op_paths(operation):
+    """Every ConfigDB location *operation* refers to, each as a tuple of path tokens.
+
+    The destination comes first, followed by the source an operation that has one reads or
+    empties. A path reaching past a field is truncated to one, and the empty tuple is the
+    whole config.
+    """
+    paths = [operation["path"]]
+    if "from" in operation:
+        paths.append(operation["from"])
+    return [tuple(jsonpointer.JsonPointer(path).parts)[:CONFIGDB_PATH_DEPTH] for path in paths]
+
+
+def op_table_names(operation):
+    """The top-level ConfigDB tables *operation* refers to, empty for the whole config."""
+    return {path[0] for path in op_paths(operation) if path}
+
+
+def written_paths(operations):
+    """The ConfigDB locations *operations* write to, each as a tuple of path tokens.
+
+    Where an operation only reads is not among them: a test asserts a value, and a copy
+    leaves its source as it was. A move does write both of its ends, since it empties one.
+    """
+    written = set()
+    for operation in operations:
+        op = operation.get("op")
+        if op == "test":
+            continue
+        paths = op_paths(operation)
+        written.update(paths[:1] if op == "copy" else paths)
+    return written
+
+
+class WriteSet:
+    """The ConfigDB locations a patch wrote, able to say what they account for.
+
+    Keeps every prefix of those locations alongside them, so that a difference is classified
+    with a few set lookups rather than a scan over every write. Classification runs over the
+    whole difference, and neither it nor the patch is bounded.
+    """
+
+    def __init__(self, paths):
+        self.paths = set(paths)
+        self.prefixes = {path[:length] for path in self.paths for length in range(len(path) + 1)}
+
+    def accounts_for(self, operation):
+        """Whether one of these writes could account for *operation*.
+
+        One location accounts for another when either contains it: writing a row accounts for
+        a difference at one of its fields, and writing a field accounts for a difference
+        reported against its row. Whole paths are compared rather than table names, which is
+        what tells a concurrent write to a table the patch also writes from the patch's own
+        non-convergence. Every end has to be accounted for, because a move stands for a
+        difference at each of them and only one of the two may be the patch's own.
+        """
+        return all(self._accounts_for(path) for path in op_paths(operation))
+
+    def _accounts_for(self, path):
+        return (path in self.prefixes
+                or any(path[:length] in self.paths for length in range(len(path))))
+
+
+def _drift_text(operations):
+    """*operations* as a drift line prints them: capped, and saying what it left out."""
+    shown = ops_without_values(operations[:MAX_LOGGED_DIFFS])
+    left_out = len(operations) - len(shown)
+    return f"{shown} and {left_out} more" if left_out else str(shown)
+
+
+def report_config_mismatch(patch_wrapper, logger, scope, written_operations, target_config,
+                           new_config, field_custom_validations=None):
+    """Return every operation by which *new_config* differs from *target_config*, logged.
+
+    Entries none of *written_operations* can account for are logged separately: the patch
+    cannot have put them there, so something else wrote to ConfigDB between the two reads.
+    That is the only record of which other writer was active. The whole difference is
+    classified before either line is capped, so what each one leaves out is the tail of its
+    own group. Where the operations were written is worked out only once there is a
+    difference, which keeps a converging patch from paying for it.
+    """
+    diffs = patch_wrapper.diff_json(target_config, new_config,
+                                    field_custom_validations=field_custom_validations)
+    if not diffs:
+        return diffs
+
+    written = WriteSet(written_paths(written_operations))
+    foreign = [op for op in diffs if not written.accounts_for(op)]
+    if foreign:
+        logger.log_warning(
+            f"{scope}: ConfigDB entries this patch does not write to differ from the target config, "
+            f"so another writer was active while it was being applied: {_drift_text(foreign)}")
+    logger.log_error(f"{scope}: ConfigDB did not reach the target config at: {_drift_text(diffs)}")
+    return diffs
+
+
+def mismatch_tables_text(operations):
+    """A readable list of the tables *operations* touch, empty when none can be named."""
+    table_names = sorted({name for op in operations for name in op_table_names(op)})
+    return f" in table(s): {', '.join(table_names)}" if table_names else ""
+
+
+>>>>>>> f1298d6e (NOS-23356: attribute post-apply drift by path, and to what the sorter wrote (#1376))
 def get_config_json():
     scope_list = [multi_asic.DEFAULT_NAMESPACE]
     all_running_config = {}
@@ -156,8 +270,19 @@ class PatchApplier:
         new_config = self.config_wrapper.get_config_db_as_json()
         self.changeapplier.remove_backend_tables_from_config(target_config)
         self.changeapplier.remove_backend_tables_from_config(new_config)
+<<<<<<< HEAD
         if not (self.patch_wrapper.verify_same_json(target_config, new_config)):
             raise GenericConfigUpdaterError(f"{scope}: after applying patch to config, there are still some parts not updated")
+=======
+        unconverged = report_config_mismatch(
+            self.patch_wrapper, self.logger, scope,
+            (op for change in changes for op in change.patch),
+            target_config, new_config, field_custom_validations=field_custom_validations)
+        if unconverged:
+            raise GenericConfigUpdaterError(
+                f"{scope}: after applying patch to config, there are still some parts not updated"
+                f"{mismatch_tables_text(unconverged)}")
+>>>>>>> f1298d6e (NOS-23356: attribute post-apply drift by path, and to what the sorter wrote (#1376))
 
         self.logger.log_notice(f"{scope} patch application completed.")
 
@@ -189,8 +314,22 @@ class ConfigReplacer:
         new_config = self.config_wrapper.get_config_db_as_json()
         self.patch_applier.changeapplier.remove_backend_tables_from_config(target_config)
         self.patch_applier.changeapplier.remove_backend_tables_from_config(new_config)
+<<<<<<< HEAD
         if not (self.patch_wrapper.verify_same_json(target_config, new_config)):
             raise GenericConfigUpdaterError(f"After replacing config, there is still some parts not updated")
+=======
+        unconverged = report_config_mismatch(
+            self.patch_wrapper, self.logger, self.scope if self.scope else HOST_NAMESPACE,
+            # The patch, not the sorter's changes: apply() already verified its own writes
+            # against this target, so anything still differing outside the patch's paths was
+            # written by someone else.
+            patch, target_config, new_config,
+            field_custom_validations=field_custom_validations)
+        if unconverged:
+            raise GenericConfigUpdaterError(
+                "After replacing config, there is still some parts not updated"
+                f"{mismatch_tables_text(unconverged)}")
+>>>>>>> f1298d6e (NOS-23356: attribute post-apply drift by path, and to what the sorter wrote (#1376))
 
         self.logger.log_notice("Config replacement completed.")
 

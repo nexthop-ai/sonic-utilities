@@ -1,7 +1,12 @@
 import json
 import jsonpatch
 import importlib
+<<<<<<< HEAD
 from jsonpointer import JsonPointer
+=======
+import inspect
+from jsonpointer import JsonPointer, JsonPointerException
+>>>>>>> f1298d6e (NOS-23356: attribute post-apply drift by path, and to what the sorter wrote (#1376))
 import sonic_yang
 import sonic_yang_ext
 import subprocess
@@ -484,9 +489,70 @@ class PatchWrapper:
         # valid if no tables dropped during cropping
         return len(cropped_config_db.keys()) == len(config_db.keys())
 
+<<<<<<< HEAD
     def verify_same_json(self, expected, actual):
         # patch will be [] if no diff, [] evaluates to False
         return not jsonpatch.make_patch(expected, actual)
+=======
+    def verify_same_json(self, expected, actual, field_custom_validations: FieldCustomValidations = None):
+        # One difference settles it, so stop at the first rather than classifying the rest.
+        return not self.diff_json(expected, actual, limit=1,
+                                  field_custom_validations=field_custom_validations)
+
+    def diff_json(self, expected, actual, field_custom_validations: FieldCustomValidations = None,
+                  limit=None):
+        """Return the patch operations by which *actual* differs from *expected*.
+
+        An empty list means the two are equivalent. *limit* stops the search once that many
+        have been found, for a caller that does not need the rest.
+        """
+        diffs = []
+        for op in jsonpatch.make_patch(expected, actual).patch:
+            if self._is_equivalent_op(op, expected, actual, field_custom_validations):
+                continue
+            diffs.append(op)
+            if limit is not None and len(diffs) >= limit:
+                break
+        return diffs
+
+    def _is_equivalent_op(self, op, expected, actual, field_custom_validations):
+        """Whether *op* is a difference in encoding only, the two values being equivalent."""
+        try:
+            if op["op"] != "replace":
+                return False
+            # A field present in field_custom_validations is not compared
+            # directly.  Instead its associated validation function (if any)
+            # is run against the stored value; None means skip validation.
+            if field_custom_validations:
+                table_field = self._path_table_field(op["path"])
+                if table_field is not None and table_field in field_custom_validations:
+                    validate = field_custom_validations.get(table_field)
+                    if validate is None:
+                        return True
+                    expected_val = JsonPointer(op["path"]).get(expected)
+                    actual_val = JsonPointer(op["path"]).get(actual)
+                    return validate(table_field[0], table_field[1], expected_val, actual_val)
+            expected_val = Decimal(str(JsonPointer(op["path"]).get(expected)))
+            actual_val = Decimal(str(JsonPointer(op["path"]).get(actual)))
+            return expected_val == actual_val
+        except (InvalidOperation, ValueError, TypeError, JsonPointerException):
+            # A list op's index need not resolve in both documents, which is a difference
+            # rather than an encoding to compare.
+            return False
+
+    @staticmethod
+    def _path_table_field(path: str) -> Optional[Tuple[str, str]]:
+        """Return the ``(table, field)`` pair *path* refers to, or None.
+
+        Only paths of exactly the form ``/TABLE/entry_key/field`` (three
+        non-empty tokens) are recognized.  Deeper paths such as
+        ``/TABLE/entry_key/subkey/field`` are not matched.
+        """
+        parts = JsonPointer(path).parts
+        if len(parts) != 3:  # must be exactly /TABLE/key/field
+            return None
+        return parts[0], parts[2]
+>>>>>>> f1298d6e (NOS-23356: attribute post-apply drift by path, and to what the sorter wrote (#1376))
 
     def generate_patch(self, current, target):
         return jsonpatch.make_patch(current, target)
