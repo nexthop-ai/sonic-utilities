@@ -149,6 +149,57 @@ class TestValidateFieldOperation:
             assert generic_config_updater.field_operation_validators.\
                 port_config_update_validator(scope, patch_element) is True
 
+    @pytest.mark.parametrize("port", ["Ethernet-Rec1", "Ethernet-IB0"])
+    @pytest.mark.parametrize("speed, allowed", [("400000", True), ("235", False)])
+    @pytest.mark.parametrize("whole_row", [True, False])
+    @patch("sonic_py_common.device_info.is_chassis", mock.MagicMock(return_value=False))
+    @patch("generic_config_updater.field_operation_validators.get_breakout_speeds",
+           mock.Mock(return_value=set()))
+    def test_port_config_update_validator_non_numbered_port(self, port, speed, allowed, whole_row):
+        # Recycle and inband ports are not named Ethernet<N>; their STATE_DB row is read by their own name.
+        if whole_row:
+            patch_element = {"path": "/PORT/" + port, "op": "add",
+                             "value": {"alias": port, "speed": speed, "fec": "none"}}
+        else:
+            patch_element = {"path": "/PORT/{}/speed".format(port), "op": "replace", "value": speed}
+        supported = {"supported_speeds": "100000,400000", "supported_fecs": "none,rs"}
+        statedb = mock.Mock(side_effect=lambda scope, table, key, field: supported[field])
+        with patch("generic_config_updater.field_operation_validators.read_statedb_entry", statedb):
+            for scope in ["localhost", "asic0"]:
+                assert generic_config_updater.field_operation_validators.\
+                    port_config_update_validator(scope, patch_element) is allowed
+        assert statedb.call_args_list
+        assert all(c.args[1:3] == ("PORT_TABLE", port) for c in statedb.call_args_list)
+
+    @patch("generic_config_updater.field_operation_validators.read_statedb_entry",
+           mock.Mock(side_effect=lambda scope, table, key, field: "100000,400000" if key == "Ethernet1/1" else ""))
+    def test_port_config_update_validator_escaped_port_key(self):
+        # JSON pointer escapes '/' in a key as '~1'
+        patch_element = {"path": "/PORT/Ethernet1~11/speed", "op": "replace", "value": "400000"}
+        assert generic_config_updater.field_operation_validators.\
+            port_config_update_validator("localhost", patch_element) is True
+        patch_element["value"] = "235"
+        assert generic_config_updater.field_operation_validators.\
+            port_config_update_validator("localhost", patch_element) is False
+
+    @patch("sonic_py_common.device_info.is_chassis", mock.MagicMock(return_value=False))
+    def test_validate_field_operation_readds_recycle_port(self, tmp_path):
+        # The whole path: from_diff of a config without the row to one with it, the real
+        # get_breakout_speeds against a platform.json that does not list the recycle port
+        row = {"alias": "Recirc1", "lanes": "622", "speed": "400000", "fec": "none", "role": "Rec"}
+        old_config = {"PORT": {"Ethernet0": {"lanes": "0,1,2,3", "speed": "400000"}}}
+        target_config = {"PORT": dict(old_config["PORT"], **{"Ethernet-Rec1": row})}
+        platform_json = tmp_path / "platform.json"
+        platform_json.write_text(json.dumps({"interfaces": {"Ethernet0": {"lanes": "0,1,2,3"}}}))
+        supported = {"supported_speeds": "", "supported_fecs": "none"}
+        statedb = mock.Mock(side_effect=lambda scope, table, key, field: supported[field])
+        with patch("generic_config_updater.field_operation_validators.read_statedb_entry", statedb), \
+                patch("sonic_py_common.device_info.get_path_to_port_config_file",
+                      mock.Mock(return_value=str(platform_json))):
+            assert generic_config_updater.field_operation_validators.get_breakout_speeds("Ethernet-Rec1") == set()
+            gu_common.ConfigWrapper().validate_field_operation(old_config, target_config)
+        assert {c.args[2] for c in statedb.call_args_list} == {"Ethernet-Rec1"}
+
     @patch("generic_config_updater.field_operation_validators.read_statedb_entry",
            mock.Mock(return_value="rs, fc"))
     def test_port_config_update_validator_invalid_fec_existing_state_db(self):

@@ -246,10 +246,10 @@ def port_config_update_validator(scope, patch_element):
         return False
     
     def _parse_port_from_path(path):
-        match = re.search(r"Ethernet\d+", path)
-        if match:
-            port = match.group(0)
-            return port
+        # /PORT/<name>[/<field>]: the whole key, so Ethernet-Rec0 and Ethernet-IB0 are found too
+        tokens = path.split("/")
+        if len(tokens) > 2 and tokens[2]:
+            return tokens[2].replace("~1", "/").replace("~0", "~")
         return None
     
     if patch_element["op"] == "remove":
