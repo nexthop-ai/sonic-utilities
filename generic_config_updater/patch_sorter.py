@@ -1758,7 +1758,13 @@ class RemoveCreateOnlyDependencyMoveGenerator:
         ref_paths = self.path_addressing.find_ref_paths(path, config)
         for ref in ref_paths:
             ref_tokens = self.path_addressing.get_path_tokens(ref)
+<<<<<<< HEAD
             if remove_parent:
+=======
+            # The parent of a row is the whole table. Removing it, or what refers to any of its rows,
+            # would also remove config that has nothing to do with this path.
+            if remove_parent and len(ref_tokens) > 2:
+>>>>>>> 6788e25e (NOS-27776: [gcu] Keep unrelated rows when re-creating a port (#1713))
                 ref_tokens.pop()
 
             # Recurse since there could be a dependency chain

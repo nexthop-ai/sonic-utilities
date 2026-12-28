@@ -2940,7 +2940,8 @@ class RemoveCreateOnlyDependencyMoveGenerator(unittest.TestCase):
         # This is a proper output even though it looks wrong.
         # Due to logic in the generator to ensure it removes the exact referenced
         # leaves for dependents, then the CreateOnly path, followed by the parents
-        # of the dependent paths.  Since this is a generator called by DFS it will
+        # of the dependent paths, or the same path again for a dependent that is a
+        # whole row.  Since this is a generator called by DFS it will
         # be called recursively so the parent may not ever be removed in practice.
         # Also since it is recursive and starts over, in practice if it did need
         # to delete the parent path, it would emit another delete of the
@@ -2949,7 +2950,7 @@ class RemoveCreateOnlyDependencyMoveGenerator(unittest.TestCase):
                            {'op': 'remove', 'path': '/VLAN_MEMBER/Vlan100|Ethernet0'},
                            {'op': 'remove', 'path': '/PORT/Ethernet0'},
                            {'op': 'remove', 'path': '/ACL_TABLE/NO-NSW-PACL-V4/ports'},
-                           {'op': 'remove', 'path': '/VLAN_MEMBER'}],
+                           {'op': 'remove', 'path': '/VLAN_MEMBER/Vlan100|Ethernet0'}],
                           moves)
 
     def test_generate__dpb_1_to_4_example(self):
@@ -2984,6 +2985,7 @@ class RemoveCreateOnlyDependencyMoveGenerator(unittest.TestCase):
 
         moves = list(self.generator.generate(ps.Diff(current_config, target_config)))
 
+<<<<<<< HEAD
         # Same teardown a value change of an existing field gets. The last move is the fallback
         # that removes the parent of the dependent, the DFS only reaches it when the others fail.
         self.verify_moves([{'op': 'remove', 'path': '/ACL_RULE/EVERFLOW|RULE_1/MIRROR_INGRESS_ACTION'},
@@ -2999,6 +3001,64 @@ class RemoveCreateOnlyDependencyMoveGenerator(unittest.TestCase):
         target_config = jsonpatch.JsonPatch([
             {'op': 'add', 'path': '/MIRROR_SESSION/EVERFLOW_TUNNEL/gre_type', 'value': '0x8949'}
         ]).apply(current_config)
+=======
+        moves = list(self.generator.generate(self._sub_interface_lanes_diff(sub_interfaces)))
+
+        self.verify_moves(expected, moves)
+
+    def _generate_with_refs(self, tables, refs):
+        """The moves for a lanes change of Ethernet440, with 'refs' as the references of each path."""
+        current_config = {
+            "PORT": {"Ethernet0": {"lanes": "1,2,3,4", "speed": "100000"},
+                     "Ethernet440": {"lanes": "697,698,699,700", "speed": "100000"}},
+            **tables,
+        }
+        target_config = jsonpatch.JsonPatch([
+            {"op": "replace", "path": "/PORT/Ethernet440/lanes", "value": "697,698"}
+        ]).apply(current_config)
+        with mock.patch.object(PathAddressing, "find_ref_paths", side_effect=lambda path, _: refs.get(path, [])):
+            return list(self.generator.generate(ps.Diff(current_config, target_config)))
+
+    def test_generate__dependents_parent_refers_to_itself__not_expanded_again(self):
+        # The parent of each of the port's dependents is a row whose own references lead back to
+        # that row. It is offered once per dependent rather than expanded again per reference at
+        # every level.
+        fields = ["/ACL_RULE/T|R1/IN_PORTS", "/ACL_RULE/T|R1/REDIRECT_ACTION"]
+        rule = {"PRIORITY": "1", "IN_PORTS": ["Ethernet440"], "REDIRECT_ACTION": "Ethernet440"}
+
+        moves = self._generate_with_refs({"ACL_RULE": {"T|R1": rule, "T|R2": {"PRIORITY": "2"}}},
+                                         {"/PORT/Ethernet440": fields, "/ACL_RULE/T|R1": fields})
+
+        self.verify_moves([{"op": "remove", "path": fields[0]}, {"op": "remove", "path": fields[1]},
+                           {"op": "remove", "path": "/PORT/Ethernet440"}] +
+                          2 * [{"op": "remove", "path": "/ACL_RULE/T|R1"}],
+                          moves)
+
+    def test_generate__acl_redirect_to_port_interface__other_rules_not_removed(self):
+        # Every redirect refers to the INTERFACE table, but only R2 to the row of the port
+        tables = {
+            "INTERFACE": {"Ethernet0": {}, "Ethernet440": {}},
+            "ACL_RULE": {"T|R1": {"PRIORITY": "1", "REDIRECT_ACTION": "10.0.0.1@Ethernet0"},
+                         "T|R2": {"PRIORITY": "2", "REDIRECT_ACTION": "10.0.1.1@Ethernet440"}},
+        }
+        refs = {"/PORT/Ethernet440": ["/INTERFACE/Ethernet440"],
+                "/INTERFACE/Ethernet440": ["/ACL_RULE/T|R2/REDIRECT_ACTION"],
+                "/INTERFACE": ["/ACL_RULE/T|R1/REDIRECT_ACTION", "/ACL_RULE/T|R2/REDIRECT_ACTION"]}
+
+        moves = self._generate_with_refs(tables, refs)
+
+        self.verify_ordered_moves([{"op": "remove", "path": "/ACL_RULE/T|R2/REDIRECT_ACTION"},
+                                   {"op": "remove", "path": "/INTERFACE/Ethernet440"},
+                                   {"op": "remove", "path": "/PORT/Ethernet440"},
+                                   {"op": "remove", "path": "/ACL_RULE/T|R2"},
+                                   {"op": "remove", "path": "/INTERFACE/Ethernet440"}],
+                                  moves)
+
+    def test_generate__port_with_bare_sub_interfaces__table_not_removed(self):
+        sub_interfaces = {"Eth440.300": {"vlan": "300", "admin_status": "up"},
+                          "Ethernet440.301": {"admin_status": "up"},
+                          "Ethernet0.10": {"admin_status": "up"}}
+>>>>>>> 6788e25e (NOS-27776: [gcu] Keep unrelated rows when re-creating a port (#1713))
 
         moves = list(self.generator.generate(ps.Diff(current_config, target_config)))
 
