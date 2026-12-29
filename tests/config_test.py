@@ -6043,6 +6043,1610 @@ class TestGetMonitServicesByPrefix(object):
         result = config._get_monit_services_by_prefix('container_memory_')
         assert result == []
 
+<<<<<<< HEAD
+=======
+class FakeYangLeaf(object):
+    def __init__(self, name):
+        self._name = name
+
+    def name(self):
+        return self._name
+
+    def keyword(self):
+        return 'leaf'
+
+    def children(self, *args, **kwargs):
+        return []
+
+
+class FakeYangLeafList(FakeYangLeaf):
+    def keyword(self):
+        return 'leaf-list'
+
+
+class FakeYangContainer(object):
+    def __init__(self, name, children):
+        self._name = name
+        self._children = children
+
+    def name(self):
+        return self._name
+
+    def keyword(self):
+        return 'container'
+
+    def children(self, *args, **kwargs):
+        return self._children
+
+
+class FakeYangTable(object):
+    """
+    Stands in for a table's YANG container. Iterates as the set of field names
+    the model describes, which is what the stubbed yang_model_field_names
+    consumes, and answers children() for the Type_1 map check.
+    """
+    def __init__(self, fields, children=()):
+        self._fields = set(fields)
+        self._children = list(children)
+
+    def __iter__(self):
+        return iter(self._fields)
+
+    def children(self, *args, **kwargs):
+        return self._children
+
+
+def fake_sonic_yang(allowed_fields_by_table, type1_tables=()):
+    """
+    Stand in for a loaded SonicYang. Each table maps to the set of field names
+    its model describes, and that set doubles as the container handed to
+    yang_model_field_names, which these tests stub to the identity.
+    """
+    sy = mock.Mock()
+    sy.loadYangModel = mock.Mock()
+    sy.confDbYangMap = {
+        table: {'container': FakeYangTable(
+            fields,
+            [FakeYangLeaf(table + '_LIST')] if table in type1_tables else [])}
+        for table, fields in allowed_fields_by_table.items()
+    }
+    return sy
+
+
+class TestYangModelFieldNames(object):
+
+    def test_collects_leaves_at_every_depth(self):
+        nested = FakeYangContainer('localhost', [
+            FakeYangLeaf('hostname'),
+            FakeYangLeafList('nameservers'),
+            FakeYangContainer('inner', [FakeYangLeaf('deep')]),
+        ])
+        table = FakeYangContainer('DEVICE_METADATA', [nested])
+
+        assert config.yang_model_field_names(table) == \
+            {'hostname', 'nameservers', 'deep'}
+
+    def test_container_with_no_leaves(self):
+        table = FakeYangContainer('EMPTY', [])
+        assert config.yang_model_field_names(table) == set()
+
+
+class TestPruneConfigToYangModels(object):
+
+    def setup_method(self):
+        self.patcher = mock.patch(
+            'config.main.yang_model_field_names', side_effect=lambda c: set(c))
+        self.patcher.start()
+
+    def teardown_method(self):
+        self.patcher.stop()
+
+    def test_table_with_no_model_is_removed_whole(self):
+        sy = fake_sonic_yang({'PORT': {'admin_status'}})
+        cfg = {
+            'PORT': {'Ethernet0': {'admin_status': 'up'}},
+            'LINK_DEBOUNCE': {'Ethernet0': {'link_down_delay': '5000'}},
+        }
+        kept, removed = config.prune_config_to_yang_models(cfg, sy)
+        assert kept == {'PORT': {'Ethernet0': {'admin_status': 'up'}}}
+        assert removed == {'LINK_DEBOUNCE': {'Ethernet0': {'link_down_delay': '5000'}}}
+
+    def test_entry_whose_every_field_is_pruned_is_dropped(self):
+        # Keeping it as {} would put an entry with no fields in front of the
+        # validator, which can fail in a new way when a leaf is mandatory. All
+        # of its data is in the quarantine.
+        sy = fake_sonic_yang({'PORT': {'admin_status'}})
+        cfg = {'PORT': {'Ethernet0': {'admin_status': 'up'},
+                        'Ethernet4': {'link_down_delay': '5000'}}}
+        kept, removed = config.prune_config_to_yang_models(cfg, sy)
+        assert kept == {'PORT': {'Ethernet0': {'admin_status': 'up'}}}
+        assert removed == {'PORT': {'Ethernet4': {'link_down_delay': '5000'}}}
+
+    def test_table_emptied_by_pruning_is_dropped(self):
+        # Same rule one level up: a table pruning emptied leaves no ghost body
+        # behind, while one that arrived empty stays.
+        sy = fake_sonic_yang({'PORT': {'admin_status'}, 'VLAN': {'vlanid'}})
+        cfg = {'PORT': {'Ethernet0': {'link_down_delay': '5000'}},
+               'VLAN': {}}
+        kept, removed = config.prune_config_to_yang_models(cfg, sy)
+        assert 'PORT' not in kept
+        assert kept['VLAN'] == {}
+        assert removed == {'PORT': {'Ethernet0': {'link_down_delay': '5000'}}}
+
+    def test_entry_that_was_already_empty_is_kept(self):
+        sy = fake_sonic_yang({'PORT': {'admin_status'}})
+        cfg = {'PORT': {'Ethernet0': {}}}
+        kept, removed = config.prune_config_to_yang_models(cfg, sy)
+        assert kept == {'PORT': {'Ethernet0': {}}}
+        assert removed == {}
+
+    def test_field_with_no_model_is_removed_from_its_entry(self):
+        sy = fake_sonic_yang({'DEVICE_METADATA': {'hostname', 'hwsku'}})
+        cfg = {
+            'DEVICE_METADATA': {
+                'localhost': {
+                    'hostname': 'humm169',
+                    'hwsku': 'NH-5010-F-O64-C2',
+                    'orch_northbond_route_zmq_enabled': 'false',
+                }
+            }
+        }
+        kept, removed = config.prune_config_to_yang_models(cfg, sy)
+        assert kept == {'DEVICE_METADATA': {
+            'localhost': {'hostname': 'humm169', 'hwsku': 'NH-5010-F-O64-C2'}}}
+        assert removed == {'DEVICE_METADATA': {
+            'localhost': {'orch_northbond_route_zmq_enabled': 'false'}}}
+
+    def test_config_matching_the_models_is_untouched(self):
+        sy = fake_sonic_yang({'DEVICE_METADATA': {'hostname'}})
+        cfg = {'DEVICE_METADATA': {'localhost': {'hostname': 'humm169'}}}
+        kept, removed = config.prune_config_to_yang_models(cfg, sy)
+        assert kept == cfg
+        assert removed == {}
+
+    def test_table_without_a_model_by_design_is_kept(self):
+        # bgpraw has no YANG model and never did, so it is not a mismatch.
+        sy = fake_sonic_yang({'DEVICE_METADATA': {'hostname'}})
+        cfg = {
+            'DEVICE_METADATA': {'localhost': {'hostname': 'humm169'}},
+            'bgpraw': {'bgpraw': {'config': 'router bgp 65100'}},
+        }
+        kept, removed = config.prune_config_to_yang_models(cfg, sy)
+        assert kept == cfg
+        assert removed == {}
+
+
+class TestPruneAgainstRealYangModels(object):
+    """
+    Every other pruner test stubs the model walk, so nothing there exercises
+    the real container traversal or any table shape beyond a flat table of
+    flat entries. This one loads the models the image ships.
+    """
+
+    def test_type1_map_survives_and_obsolete_field_is_dropped(self):
+        import sonic_yang
+        sy = sonic_yang.SonicYang(config.YANG_DIR)
+        sy.loadYangModel()
+        cfg = {
+            # Field names here are dscp values, not leaf names.
+            'DSCP_TO_TC_MAP': {'AZURE': {'0': '1', '63': '7'}},
+            'CABLE_LENGTH': {'AZURE': {'Ethernet0': '5m'}},
+            'DEVICE_METADATA': {'localhost': {
+                'hostname': 'humm169',
+                'orch_southbound_zmq_enabled': 'true',
+            }},
+        }
+        kept, removed = config.prune_config_to_yang_models(cfg, sy)
+
+        assert kept['DSCP_TO_TC_MAP'] == {'AZURE': {'0': '1', '63': '7'}}
+        assert kept['CABLE_LENGTH'] == {'AZURE': {'Ethernet0': '5m'}}
+        assert 'DSCP_TO_TC_MAP' not in removed
+        assert 'CABLE_LENGTH' not in removed
+
+        assert kept['DEVICE_METADATA']['localhost'] == {'hostname': 'humm169'}
+        assert removed['DEVICE_METADATA']['localhost'] == \
+            {'orch_southbound_zmq_enabled': 'true'}
+
+
+class TestCtrlplanePriorityGateAgainstRealYangModels(object):
+    """
+    The reconcile step finds the CTRLPLANE PRIORITY must by its text. Whatever
+    models the image ships, the gate has to say what they do: refuse two rules
+    of one CTRLPLANE table with the same PRIORITY, or accept them.
+    """
+
+    @staticmethod
+    def refused(sy, priorities):
+        import sonic_yang
+        cfg = {
+            'ACL_TABLE': {'SSH_ONLY': {'policy_desc': 'SSH_ONLY', 'services': ['SSH'], 'stage': 'ingress',
+                                       'type': 'CTRLPLANE'}},
+            'ACL_RULE': {
+                'SSH_ONLY|RULE_{}'.format(i): {
+                    'PACKET_ACTION': 'ACCEPT', 'PRIORITY': priority, 'SRC_IP': '192.0.2.{}/32'.format(i)}
+                for i, priority in enumerate(priorities)},
+        }
+        try:
+            sy.loadData(configdbJson=cfg)
+            sy.validate_data_tree()
+            return False
+        except sonic_yang.SonicYangException:
+            return True
+
+    def test_gate_matches_what_the_models_refuse(self):
+        import sonic_yang
+        sy = sonic_yang.SonicYang(config.YANG_DIR)
+        sy.loadYangModel()
+
+        # The same rules with a PRIORITY each are valid, so a refusal of the pair can only be the shared PRIORITY.
+        assert not self.refused(sy, ['10000', '10001'])
+        refused = self.refused(sy, ['10000', '10000'])
+        assert config.models_refuse_duplicate_ctrlplane_priority(sy) == refused
+        if not refused:
+            pytest.skip("gate checked only as 'accepts': the loaded models have no must against a shared CTRLPLANE "
+                        "PRIORITY")
+
+
+class TestSplitRouterInterfaceVlanConflicts(object):
+
+    def test_memberships_of_addressed_router_interfaces_are_split_out(self):
+        cfg = {
+            'INTERFACE': {'Ethernet0': {}, 'Ethernet0|10.0.0.1/31': {}},
+            'PORTCHANNEL_INTERFACE': {'PortChannel2|10.0.0.3/31': {}},
+            'VLAN_MEMBER': {
+                'Vlan10|Ethernet0': {'tagging_mode': 'untagged'},
+                'Vlan10|PortChannel2': {'tagging_mode': 'tagged'},
+                'Vlan10|Ethernet4': {'tagging_mode': 'untagged'},
+            },
+        }
+        kept, removed = config.split_router_interface_vlan_conflicts(cfg)
+        assert kept['VLAN_MEMBER'] == {'Vlan10|Ethernet4': {'tagging_mode': 'untagged'}}
+        assert kept['INTERFACE'] == cfg['INTERFACE']
+        assert kept['PORTCHANNEL_INTERFACE'] == cfg['PORTCHANNEL_INTERFACE']
+        assert removed == {'VLAN_MEMBER': {
+            'Vlan10|Ethernet0': {'tagging_mode': 'untagged'},
+            'Vlan10|PortChannel2': {'tagging_mode': 'tagged'},
+        }}
+
+    def test_bare_router_interface_row_of_a_vlan_member_is_split_out(self):
+        cfg = {
+            'INTERFACE': {'Ethernet4': {'mpls': 'enable'}, 'Ethernet8': {}, 'Ethernet8|10.0.0.5/31': {}},
+            'VLAN_MEMBER': {'Vlan10|Ethernet4': {'tagging_mode': 'untagged'}},
+        }
+        kept, removed = config.split_router_interface_vlan_conflicts(cfg)
+        assert kept['VLAN_MEMBER'] == cfg['VLAN_MEMBER']
+        assert kept['INTERFACE'] == {'Ethernet8': {}, 'Ethernet8|10.0.0.5/31': {}}
+        assert removed == {'INTERFACE': {'Ethernet4': {'mpls': 'enable'}}}
+
+    def test_table_the_split_empties_is_left_out(self):
+        cfg = {
+            'INTERFACE': {'Ethernet0': {}, 'Ethernet0|10.0.0.1/31': {}},
+            'VLAN_MEMBER': {'Vlan10|Ethernet0': {'tagging_mode': 'untagged'}},
+        }
+        kept, removed = config.split_router_interface_vlan_conflicts(cfg)
+        assert 'VLAN_MEMBER' not in kept
+        assert removed == {'VLAN_MEMBER': {'Vlan10|Ethernet0': {'tagging_mode': 'untagged'}}}
+
+    def test_config_without_a_conflict_is_untouched(self):
+        cfg = {
+            'INTERFACE': {'Ethernet0': {}},
+            'VLAN_MEMBER': {'Vlan10|Ethernet4': {'tagging_mode': 'untagged'}},
+        }
+        kept, removed = config.split_router_interface_vlan_conflicts(cfg)
+        assert kept == cfg
+        assert removed == {}
+
+
+class TestMergeConfigFragments(object):
+
+    def test_fields_of_a_shared_entry_are_merged(self):
+        first = {'VLAN_MEMBER': {'Vlan10|Ethernet0': {'old_field': '1'}},
+                 'LINK_DEBOUNCE': {'Ethernet0': {'link_down_delay': '5000'}}}
+        second = {'VLAN_MEMBER': {'Vlan10|Ethernet0': {'tagging_mode': 'untagged'},
+                                  'Vlan10|Ethernet4': {'tagging_mode': 'tagged'}}}
+        assert config.merge_config_fragments(first, second) == {
+            'VLAN_MEMBER': {
+                'Vlan10|Ethernet0': {'old_field': '1', 'tagging_mode': 'untagged'},
+                'Vlan10|Ethernet4': {'tagging_mode': 'tagged'},
+            },
+            'LINK_DEBOUNCE': {'Ethernet0': {'link_down_delay': '5000'}},
+        }
+        assert first == {'VLAN_MEMBER': {'Vlan10|Ethernet0': {'old_field': '1'}},
+                         'LINK_DEBOUNCE': {'Ethernet0': {'link_down_delay': '5000'}}}
+
+
+class TestReconcileConfigFile(object):
+
+    def write_config(self, tmp_path, config_dict):
+        path = os.path.join(str(tmp_path), 'config_db.json')
+        with open(path, 'w') as f:
+            json.dump(config_dict, f)
+        return path
+
+    def test_quarantines_and_rewrites_the_file(self, tmp_path):
+        path = self.write_config(tmp_path, {
+            'DEVICE_METADATA': {
+                'localhost': {
+                    'hostname': 'humm169',
+                    'orch_northbond_route_zmq_enabled': 'false',
+                }
+            },
+            'LINK_DEBOUNCE': {'Ethernet0': {'link_down_delay': '5000'}},
+        })
+        sy = fake_sonic_yang({'DEVICE_METADATA': {'hostname'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        assert quarantine == {
+            'DEVICE_METADATA': {'localhost': {'orch_northbond_route_zmq_enabled': 'false'}},
+            'LINK_DEBOUNCE': {'Ethernet0': {'link_down_delay': '5000'}},
+        }
+        with open(path) as f:
+            assert json.load(f) == {
+                'DEVICE_METADATA': {'localhost': {'hostname': 'humm169'}}}
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def test_vlan_member_of_a_router_interface_is_quarantined(self, tmp_path):
+        path = self.write_config(tmp_path, {
+            'PORTCHANNEL_INTERFACE': {'PortChannel2': {}, 'PortChannel2|10.0.0.3/31': {}},
+            'VLAN_MEMBER': {
+                'Vlan10|PortChannel2': {'tagging_mode': 'untagged'},
+                'Vlan10|Ethernet4': {'tagging_mode': 'untagged'},
+            },
+        })
+        sy = fake_sonic_yang({'PORTCHANNEL_INTERFACE': set(),
+                              'VLAN_MEMBER': {'tagging_mode'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: VLAN_MEMBER|Vlan10|PortChannel2 was not loaded because PortChannel2 is a " \
+               "router interface".format(path) in printed
+        assert not any("has no YANG model" in line for line in printed)
+        assert quarantine == {'VLAN_MEMBER': {
+            'Vlan10|PortChannel2': {'tagging_mode': 'untagged'}}}
+        with open(path) as f:
+            assert json.load(f) == {
+                'PORTCHANNEL_INTERFACE': {'PortChannel2': {}, 'PortChannel2|10.0.0.3/31': {}},
+                'VLAN_MEMBER': {'Vlan10|Ethernet4': {'tagging_mode': 'untagged'}},
+            }
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def test_other_mode_stp_config_is_quarantined(self, tmp_path):
+        path = self.write_config(tmp_path, {
+            'STP': {'GLOBAL': {'mode': 'pvst', 'priority': '4096'}},
+            'STP_MST_INST': {'1': {'bridge_priority': '4096'}},
+        })
+        sy = fake_sonic_yang({'STP': {'mode', 'priority'},
+                              'STP_MST_INST': {'bridge_priority'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: STP_MST_INST|1 belongs to the other spanning-tree mode, the mode is " \
+               "pvst".format(path) in printed
+        assert quarantine == {'STP_MST_INST': {'1': {'bridge_priority': '4096'}}}
+        with open(path) as f:
+            assert json.load(f) == {'STP': {'GLOBAL': {'mode': 'pvst', 'priority': '4096'}}}
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def test_local_voq_queue_row_of_a_missing_port_is_quarantined(self, tmp_path):
+        path = self.write_config(tmp_path, {
+            'DEVICE_METADATA': {'localhost': {'hostname': 'lc1', 'asic_name': 'Asic0'}},
+            'PORT': {'Ethernet0': {'mtu': '9100'}},
+            'QUEUE': {
+                'lc1|Asic0|Ethernet0|3': {'scheduler': 'scheduler.0'},
+                'lc1|Asic0|Ethernet216|3': {'scheduler': 'scheduler.0'},
+                'lc2|Asic0|Ethernet216|3': {'scheduler': 'scheduler.0'},
+            },
+        })
+        sy = fake_sonic_yang({'DEVICE_METADATA': {'hostname', 'asic_name'}, 'PORT': {'mtu'},
+                              'QUEUE': {'scheduler'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: QUEUE|lc1|Asic0|Ethernet216|3 was not loaded because port Ethernet216 " \
+               "does not exist".format(path) in printed
+        assert quarantine == {'QUEUE': {'lc1|Asic0|Ethernet216|3': {'scheduler': 'scheduler.0'}}}
+        with open(path) as f:
+            assert sorted(json.load(f)['QUEUE']) == ['lc1|Asic0|Ethernet0|3', 'lc2|Asic0|Ethernet216|3']
+
+    def test_queue_rows_with_no_field_are_quarantined(self, tmp_path):
+        """An empty BUFFER_QUEUE row fails YANG, so the saved file loses it before the check."""
+        path = self.write_config(tmp_path, {
+            'PORT': {'Ethernet0': {'mtu': '9100'}},
+            'QUEUE': {'Ethernet0|3': {'scheduler': 'scheduler.0'}, 'Ethernet0|5': {}},
+            'BUFFER_QUEUE': {'Ethernet0|7': {}},
+        })
+        sy = fake_sonic_yang({'PORT': {'mtu'}, 'QUEUE': {'scheduler'}, 'BUFFER_QUEUE': {'profile'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: QUEUE|Ethernet0|5 was not loaded because it has no field".format(path) in printed
+        assert "{}: BUFFER_QUEUE|Ethernet0|7 was not loaded because it has no field".format(path) in printed
+        assert quarantine == {'QUEUE': {'Ethernet0|5': {}}, 'BUFFER_QUEUE': {'Ethernet0|7': {}}}
+        with open(path) as f:
+            saved = json.load(f)
+        assert saved['QUEUE'] == {'Ethernet0|3': {'scheduler': 'scheduler.0'}}
+        assert saved['BUFFER_QUEUE'] == {}
+
+    def test_vlan_mtu_above_a_member_is_lowered_and_recorded(self, tmp_path):
+        path = self.write_config(tmp_path, {
+            'VLAN': {'Vlan10': {'vlanid': '10'}},
+            'PORT': {'Ethernet0': {'mtu': '9000'}},
+            'VLAN_MEMBER': {'Vlan10|Ethernet0': {'tagging_mode': 'untagged'}},
+        })
+        sy = fake_sonic_yang({'VLAN': {'vlanid', 'mtu'}, 'PORT': {'mtu'},
+                              'VLAN_MEMBER': {'tagging_mode'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: VLAN|Vlan10 mtu lowered from 9100 (unset) to 9000, the mtu of member " \
+               "Ethernet0; routed traffic on Vlan10 is now limited to 9000 toward every member".format(path) in printed
+        assert quarantine == {'VLAN': {'Vlan10': {'mtu': '9100'}}}
+        with open(path) as f:
+            assert json.load(f)['VLAN'] == {'Vlan10': {'vlanid': '10', 'mtu': '9000'}}
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def test_port_pfc_asym_on_is_set_to_off_and_recorded(self, tmp_path):
+        path = self.write_config(tmp_path, {
+            'PORT': {'Ethernet0': {'mtu': '9100', 'pfc_asym': 'on'},
+                     'Ethernet4': {'mtu': '9100', 'pfc_asym': 'off'}},
+        })
+        sy = fake_sonic_yang({'PORT': {'mtu', 'pfc_asym'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: PORT|Ethernet0 pfc_asym set to off because asymmetric PFC is not " \
+               "supported".format(path) in printed
+        assert quarantine == {'PORT': {'Ethernet0': {'pfc_asym': 'on'}}}
+        with open(path) as f:
+            assert json.load(f)['PORT'] == {'Ethernet0': {'mtu': '9100', 'pfc_asym': 'off'},
+                                            'Ethernet4': {'mtu': '9100', 'pfc_asym': 'off'}}
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    @pytest.mark.parametrize('gated', [True, False])
+    def test_hw_sflow_with_two_default_vrf_collectors_is_disabled_and_recorded(self, tmp_path, gated):
+        collectors = {'a0': {'collector_ip': 'fd00:105:127::2'}, 'c1': {'collector_ip': 'fd00:105:128::2'}}
+        path = self.write_config(tmp_path, {
+            'SFLOW': {'global': {'admin_state': 'up', 'hardware_accelerated': 'enable'}},
+            'SFLOW_COLLECTOR': collectors,
+        })
+        sy = fake_sonic_yang({'SFLOW': {'admin_state', 'hardware_accelerated'},
+                              'SFLOW_COLLECTOR': {'collector_ip', 'collector_vrf'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.models_limit_hw_sflow_collectors', return_value=gated), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        with open(path) as f:
+            saved = json.load(f)
+        assert saved['SFLOW_COLLECTOR'] == collectors
+        if not gated:
+            # Models without the must accept the config, so it is left alone.
+            assert quarantine == {}
+            assert saved['SFLOW'] == {'global': {'admin_state': 'up', 'hardware_accelerated': 'enable'}}
+            assert not os.path.exists(path + config.CONFIG_DB_QUARANTINE_SUFFIX)
+            return
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: SFLOW|global hardware_accelerated set to disable because HW sFlow uses one collector " \
+               "and the default VRF has 2 (a0, c1)".format(path) in printed
+        assert quarantine == {'SFLOW': {'global': {'hardware_accelerated': 'enable'}}}
+        assert saved['SFLOW'] == {'global': {'admin_state': 'up', 'hardware_accelerated': 'disable'}}
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    @pytest.mark.parametrize('gated', [True, False])
+    def test_hw_sflow_with_mgmt_vrf_collector_is_disabled_and_recorded(self, tmp_path, gated):
+        # One collector, so only the VRF rule can apply; gated toggles the models carrying it.
+        collectors = {'m1': {'collector_ip': '10.144.1.2', 'collector_vrf': 'mgmt'}}
+        path = self.write_config(tmp_path, {
+            'SFLOW': {'global': {'admin_state': 'up', 'hardware_accelerated': 'enable'}},
+            'SFLOW_COLLECTOR': collectors,
+        })
+        sy = fake_sonic_yang({'SFLOW': {'admin_state', 'hardware_accelerated'},
+                              'SFLOW_COLLECTOR': {'collector_ip', 'collector_vrf'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.models_limit_hw_sflow_collectors', return_value=True), \
+                mock.patch('config.main.models_limit_hw_sflow_collector_vrf', return_value=gated), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        with open(path) as f:
+            saved = json.load(f)
+        assert saved['SFLOW_COLLECTOR'] == collectors
+        if not gated:
+            # Models without the must accept the config, so it is left alone.
+            assert quarantine == {}
+            assert saved['SFLOW'] == {'global': {'admin_state': 'up', 'hardware_accelerated': 'enable'}}
+            assert not os.path.exists(path + config.CONFIG_DB_QUARANTINE_SUFFIX)
+            return
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: SFLOW|global hardware_accelerated set to disable because HW sFlow sends to the " \
+               "default VRF only and m1 is in another VRF".format(path) in printed
+        assert quarantine == {'SFLOW': {'global': {'hardware_accelerated': 'enable'}}}
+        assert saved['SFLOW'] == {'global': {'admin_state': 'up', 'hardware_accelerated': 'disable'}}
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def test_hw_sflow_breaking_both_collector_rules_is_recorded_once(self, tmp_path):
+        path = self.write_config(tmp_path, {
+            'SFLOW': {'global': {'admin_state': 'up', 'hardware_accelerated': 'enable'}},
+            'SFLOW_COLLECTOR': {'a0': {'collector_ip': 'fd00:105:127::2'},
+                                'c1': {'collector_ip': 'fd00:105:128::2'},
+                                'm1': {'collector_ip': '10.144.1.2', 'collector_vrf': 'mgmt'}},
+        })
+        sy = fake_sonic_yang({'SFLOW': {'admin_state', 'hardware_accelerated'},
+                              'SFLOW_COLLECTOR': {'collector_ip', 'collector_vrf'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.models_limit_hw_sflow_collectors', return_value=True), \
+                mock.patch('config.main.models_limit_hw_sflow_collector_vrf', return_value=True), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        sflow_lines = [c.args[0] for c in secho.call_args_list if 'SFLOW|global' in c.args[0]]
+        assert sflow_lines == ["{}: SFLOW|global hardware_accelerated set to disable because HW sFlow uses one "
+                               "collector and the default VRF has 2 (a0, c1)".format(path)]
+        assert quarantine == {'SFLOW': {'global': {'hardware_accelerated': 'enable'}}}
+
+    def test_sub_interface_ipv6_use_link_local_only_is_moved_and_recorded(self, tmp_path):
+        path = self.write_config(tmp_path, {
+            'INTERFACE': {'Ethernet0.10': {'ipv6_use_link_local_only': 'enable'}},
+            'VLAN_SUB_INTERFACE': {'Ethernet0.10': {'admin_status': 'up'}},
+        })
+        sy = fake_sonic_yang({'INTERFACE': {'ipv6_use_link_local_only'},
+                              'VLAN_SUB_INTERFACE': {'admin_status', 'ipv6_use_link_local_only'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        # A moved value is reported, but not as dropped configuration.
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert printed == ["{}: INTERFACE|Ethernet0.10 ipv6_use_link_local_only moved to "
+                           "VLAN_SUB_INTERFACE|Ethernet0.10".format(path)]
+        assert quarantine == {}
+        with open(path) as f:
+            saved = json.load(f)
+        assert 'INTERFACE' not in saved
+        assert saved['VLAN_SUB_INTERFACE'] == {
+            'Ethernet0.10': {'admin_status': 'up', 'ipv6_use_link_local_only': 'enable'}}
+        assert not os.path.exists(path + config.CONFIG_DB_QUARANTINE_SUFFIX)
+
+    def test_legacy_static_route_is_converted_before_pruning(self, tmp_path):
+        old = {'default|198.51.100.0/24': {'nexthop': '172.30.0.10', 'ifname': '', 'blackhole': 'false'}}
+        path = self.write_config(tmp_path, {'STATIC_ROUTE': old})
+        sy = fake_sonic_yang({'STATIC_ROUTE': {'advertise'}, 'STATIC_ROUTE_NEXTHOP': {'blackhole'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        assert quarantine == {'STATIC_ROUTE': old}
+        with open(path) as f:
+            assert json.load(f) == {
+                'STATIC_ROUTE': {'default|198.51.100.0/24': {'advertise': 'true'}},
+                'STATIC_ROUTE_NEXTHOP': {'default|198.51.100.0/24|172.30.0.10|none': {'blackhole': 'false'}}}
+
+    def test_sub_interface_old_row_with_other_fields_is_recorded(self, tmp_path):
+        path = self.write_config(tmp_path, {
+            'INTERFACE': {'Ethernet0.20': {'ipv6_use_link_local_only': 'enable', 'vrf_name': 'Vrf1'}},
+            'VLAN_SUB_INTERFACE': {'Ethernet0.20': {'admin_status': 'up'}},
+        })
+        sy = fake_sonic_yang({'INTERFACE': {'ipv6_use_link_local_only', 'vrf_name'},
+                              'VLAN_SUB_INTERFACE': {'admin_status', 'ipv6_use_link_local_only'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: INTERFACE|Ethernet0.20 {{'vrf_name': 'Vrf1'}} not loaded, the models refuse a " \
+               "sub-interface row in INTERFACE".format(path) in printed
+        assert quarantine == {'INTERFACE': {'Ethernet0.20': {'vrf_name': 'Vrf1'}}}
+        with open(path) as f:
+            saved = json.load(f)
+        assert 'INTERFACE' not in saved
+        assert saved['VLAN_SUB_INTERFACE'] == {
+            'Ethernet0.20': {'admin_status': 'up', 'ipv6_use_link_local_only': 'enable'}}
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def test_sub_interface_ipv6_use_link_local_only_waits_for_models_with_the_leaf(self, tmp_path):
+        sub_intf_config = {
+            'INTERFACE': {'Ethernet0.10': {'ipv6_use_link_local_only': 'enable'}},
+            'VLAN_SUB_INTERFACE': {'Ethernet0.10': {'admin_status': 'up'}},
+        }
+        path = self.write_config(tmp_path, sub_intf_config)
+        sy = fake_sonic_yang({'INTERFACE': {'ipv6_use_link_local_only'},
+                              'VLAN_SUB_INTERFACE': {'admin_status'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        secho.assert_not_called()
+        assert quarantine == {}
+        with open(path) as f:
+            assert json.load(f) == sub_intf_config
+
+    def test_sub_interface_created_row_takes_only_what_the_model_has(self, tmp_path):
+        path = self.write_config(tmp_path, {
+            'INTERFACE': {'Ethernet0.20': {'ipv6_use_link_local_only': 'enable', 'vrf_name': 'Vrf1'}},
+        })
+        sy = fake_sonic_yang({'INTERFACE': {'ipv6_use_link_local_only', 'vrf_name'},
+                              'VLAN_SUB_INTERFACE': {'admin_status', 'ipv6_use_link_local_only'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        # Pruning, after the move, takes what the model lacks out of the created row, and only it records it.
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert printed[-1].endswith(config.CONFIG_DB_QUARANTINE_SUFFIX)
+        assert printed[:-1] == [
+            "{}: VLAN_SUB_INTERFACE|Ethernet0.20 has no YANG model in this image for vrf_name and it was "
+            "not loaded".format(path),
+            "{}: INTERFACE|Ethernet0.20 ipv6_use_link_local_only VLAN_SUB_INTERFACE|Ethernet0.20 created with "
+            "{{'ipv6_use_link_local_only': 'enable', 'vrf_name': 'Vrf1'}}".format(path),
+        ]
+        assert quarantine == {'VLAN_SUB_INTERFACE': {'Ethernet0.20': {'vrf_name': 'Vrf1'}}}
+        with open(path) as f:
+            assert json.load(f) == {
+                'VLAN_SUB_INTERFACE': {'Ethernet0.20': {'ipv6_use_link_local_only': 'enable'}}}
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def test_sub_interface_old_row_field_its_own_model_lacks_creates_the_row(self, tmp_path):
+        # The move runs before pruning, so admin_status, which INTERFACE does not model, still
+        # configures the sub-interface, as it does for db_migrator.
+        path = self.write_config(tmp_path, {
+            'INTERFACE': {'Ethernet0.30': {'ipv6_use_link_local_only': 'enable', 'admin_status': 'up'}},
+        })
+        sy = fake_sonic_yang({'INTERFACE': {'ipv6_use_link_local_only', 'vrf_name'},
+                              'VLAN_SUB_INTERFACE': {'admin_status', 'ipv6_use_link_local_only'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert printed == [
+            "{}: INTERFACE|Ethernet0.30 ipv6_use_link_local_only VLAN_SUB_INTERFACE|Ethernet0.30 created with "
+            "{{'ipv6_use_link_local_only': 'enable', 'admin_status': 'up'}}".format(path),
+        ]
+        assert quarantine == {}
+        with open(path) as f:
+            assert json.load(f) == {
+                'VLAN_SUB_INTERFACE': {'Ethernet0.30': {'ipv6_use_link_local_only': 'enable', 'admin_status': 'up'}}}
+        assert not os.path.exists(path + config.CONFIG_DB_QUARANTINE_SUFFIX)
+
+    def test_table_pruning_empties_is_reported_by_field(self, tmp_path):
+        path = self.write_config(tmp_path, {
+            'INTERFACE': {'Ethernet0.10': {'ipv6_use_link_local_only': 'enable'}, 'Ethernet0': {'unknown_leaf': 'x'}},
+            'VLAN_SUB_INTERFACE': {'Ethernet0.10': {'admin_status': 'up'}},
+            'NO_SUCH_TABLE': {'k': {'f': 'v'}},
+        })
+        sy = fake_sonic_yang({'INTERFACE': {'ipv6_use_link_local_only'},
+                              'VLAN_SUB_INTERFACE': {'admin_status', 'ipv6_use_link_local_only'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        # INTERFACE has a model; the move took one row, and pruning emptied it of the other.
+        assert "{}: INTERFACE|Ethernet0 has no YANG model in this image for unknown_leaf and it was " \
+               "not loaded".format(path) in printed
+        assert not any("table INTERFACE" in line for line in printed)
+        assert "{}: table NO_SUCH_TABLE has no YANG model in this image; its entries k were not " \
+               "loaded".format(path) in printed
+        with open(path) as f:
+            assert 'INTERFACE' not in json.load(f)
+
+    def test_headroom_type_outside_dynamic_model_is_dropped_and_recorded(self, tmp_path):
+        path = self.write_config(tmp_path, {
+            'DEVICE_METADATA': {'localhost': {'buffer_model': 'traditional'}},
+            'BUFFER_PROFILE': {'pg_lossless': {'pool': 'ingress_lossless_pool', 'size': '0',
+                                               'headroom_type': 'dynamic'},
+                               'egress_lossy': {'pool': 'egress_lossy_pool', 'size': '0'}},
+        })
+        sy = fake_sonic_yang({'DEVICE_METADATA': {'buffer_model'},
+                              'BUFFER_PROFILE': {'pool', 'size', 'headroom_type'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: BUFFER_PROFILE|pg_lossless headroom_type dynamic dropped because only the dynamic " \
+               "buffer model calculates headroom".format(path) in printed
+        assert quarantine == {'BUFFER_PROFILE': {'pg_lossless': {'headroom_type': 'dynamic'}}}
+        with open(path) as f:
+            assert json.load(f)['BUFFER_PROFILE'] == {
+                'pg_lossless': {'pool': 'ingress_lossless_pool', 'size': '0'},
+                'egress_lossy': {'pool': 'egress_lossy_pool', 'size': '0'}}
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def test_headroom_type_in_dynamic_model_is_kept(self, tmp_path):
+        content = {
+            'DEVICE_METADATA': {'localhost': {'buffer_model': 'dynamic'}},
+            'BUFFER_PROFILE': {'pg_lossless': {'pool': 'ingress_lossless_pool', 'headroom_type': 'dynamic'}},
+        }
+        path = self.write_config(tmp_path, content)
+        sy = fake_sonic_yang({'DEVICE_METADATA': {'buffer_model'},
+                              'BUFFER_PROFILE': {'pool', 'headroom_type'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            assert config.reconcile_config_file_with_yang_models(path) == {}
+
+        with open(path) as f:
+            assert json.load(f) == content
+        assert not os.path.exists(path + config.CONFIG_DB_QUARANTINE_SUFFIX)
+
+    VXLAN_MAP_CONFIG = {
+        'VLAN': {'Vlan1000': {'vlanid': '1000'}},
+        'VXLAN_TUNNEL': {'vtep1': {'src_ip': '10.0.0.1'}},
+        'VXLAN_TUNNEL_MAP': {'vtep1|map_11000_Vlan1000': {'vlan': 'Vlan1000', 'vni': '11000'},
+                             'vtep1|map_11999_Vlan1999': {'vlan': 'Vlan1999', 'vni': '11999'}},
+    }
+    VXLAN_MAP_MODELS = {'VLAN': {'vlanid'}, 'VXLAN_TUNNEL': {'src_ip'}, 'VXLAN_TUNNEL_MAP': {'vlan', 'vni'}}
+
+    def test_vxlan_tunnel_map_of_a_missing_vlan_is_dropped_and_recorded(self, tmp_path):
+        path = self.write_config(tmp_path, self.VXLAN_MAP_CONFIG)
+        sy = fake_sonic_yang(self.VXLAN_MAP_MODELS)
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.models_require_vxlan_map_vlan', return_value=True), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: VXLAN_TUNNEL_MAP|vtep1|map_11999_Vlan1999 was not loaded because Vlan1999 does not " \
+               "exist".format(path) in printed
+        orphan = {'VXLAN_TUNNEL_MAP': {'vtep1|map_11999_Vlan1999': {'vlan': 'Vlan1999', 'vni': '11999'}}}
+        assert quarantine == orphan
+        with open(path) as f:
+            assert json.load(f)['VXLAN_TUNNEL_MAP'] == {
+                'vtep1|map_11000_Vlan1000': {'vlan': 'Vlan1000', 'vni': '11000'}}
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == orphan
+
+    def test_vxlan_tunnel_map_of_a_missing_vlan_is_kept_when_the_models_accept_it(self, tmp_path):
+        path = self.write_config(tmp_path, self.VXLAN_MAP_CONFIG)
+        sy = fake_sonic_yang(self.VXLAN_MAP_MODELS)
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        secho.assert_not_called()
+        assert quarantine == {}
+        with open(path) as f:
+            assert json.load(f) == self.VXLAN_MAP_CONFIG
+
+    def test_global_dscp_to_tc_map_the_models_refuse_is_dropped_and_recorded(self, tmp_path):
+        path = self.write_config(tmp_path, {
+            'PORT_QOS_MAP': {'global': {'dscp_to_tc_map': 'AZURE', 'tc_to_dscp_map': 'AZURE'},
+                             'Ethernet0': {'dscp_to_tc_map': 'AZURE', 'pfc_enable': '3,4'}},
+        })
+        sy = fake_sonic_yang({'PORT_QOS_MAP': {'dscp_to_tc_map', 'tc_to_dscp_map', 'pfc_enable'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.models_refuse_global_dscp_to_tc_map', return_value=True), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: PORT_QOS_MAP|global dscp_to_tc_map AZURE dropped because this platform binds the " \
+               "map per interface".format(path) in printed
+        assert quarantine == {'PORT_QOS_MAP': {'global': {'dscp_to_tc_map': 'AZURE'}}}
+        with open(path) as f:
+            # The per-port binding is the supported one, and survives.
+            assert json.load(f)['PORT_QOS_MAP'] == {
+                'global': {'tc_to_dscp_map': 'AZURE'},
+                'Ethernet0': {'dscp_to_tc_map': 'AZURE', 'pfc_enable': '3,4'}}
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def test_global_dscp_to_tc_map_is_kept_when_the_models_accept_it(self, tmp_path):
+        content = {'PORT_QOS_MAP': {'global': {'dscp_to_tc_map': 'AZURE'}}}
+        path = self.write_config(tmp_path, content)
+        sy = fake_sonic_yang({'PORT_QOS_MAP': {'dscp_to_tc_map'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.models_refuse_global_dscp_to_tc_map', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            assert config.reconcile_config_file_with_yang_models(path) == {}
+
+        with open(path) as f:
+            assert json.load(f) == content
+        assert not os.path.exists(path + config.CONFIG_DB_QUARANTINE_SUFFIX)
+
+    def test_empty_bgp_auth_password_is_dropped_and_recorded(self, tmp_path):
+        path = self.write_config(tmp_path, {
+            'BGP_NEIGHBOR': {'10.0.0.1': {'asn': '65001', 'auth_password': ''}},
+        })
+        sy = fake_sonic_yang({'BGP_NEIGHBOR': {'asn', 'auth_password'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.tables_refusing_empty_bgp_auth_password', return_value=['BGP_NEIGHBOR']), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: BGP_NEIGHBOR|10.0.0.1 auth_password dropped because the YANG model refuses an empty one".format(
+            path) in printed
+        assert quarantine == {'BGP_NEIGHBOR': {'10.0.0.1': {'auth_password': ''}}}
+        with open(path) as f:
+            assert json.load(f)['BGP_NEIGHBOR'] == {'10.0.0.1': {'asn': '65001'}}
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def test_empty_bgp_auth_password_is_kept_when_the_model_accepts_it(self, tmp_path):
+        path = self.write_config(tmp_path, {
+            'BGP_NEIGHBOR': {'10.0.0.1': {'asn': '65001', 'auth_password': ''}},
+        })
+        sy = fake_sonic_yang({'BGP_NEIGHBOR': {'asn', 'auth_password'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        assert quarantine == {}
+        with open(path) as f:
+            assert json.load(f)['BGP_NEIGHBOR'] == {'10.0.0.1': {'asn': '65001', 'auth_password': ''}}
+
+    def test_telemetry_subscription_without_a_destination_group_is_quarantined(self, tmp_path):
+        bad = {'dst_group': 'CI', 'path_target': 'COUNTERS_DB', 'paths': 'COUNTERS/Ethernet*'}
+        path = self.write_config(tmp_path, {
+            'TELEMETRY_CLIENT': {
+                'DestinationGroup|DCI': {'dst_addr': '10.0.0.2:8081'},
+                'Subscription|GOOD': dict(bad, dst_group='DCI'),
+                'Subscription|A': bad,
+            },
+        })
+        sy = fake_sonic_yang({'TELEMETRY_CLIENT': {'dst_addr', 'dst_group', 'path_target', 'paths'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: TELEMETRY_CLIENT|Subscription|A dropped: dst_group 'CI' names no DestinationGroup, " \
+               "so it had no collector to dial".format(path) in printed
+        assert quarantine == {'TELEMETRY_CLIENT': {'Subscription|A': bad}}
+        with open(path) as f:
+            assert sorted(json.load(f)['TELEMETRY_CLIENT']) == ['DestinationGroup|DCI', 'Subscription|GOOD']
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def refused_paths_config(self, tmp_path):
+        return self.write_config(tmp_path, {
+            'TELEMETRY_CLIENT': {
+                'DestinationGroup|HS': {'dst_addr': '10.0.0.2:8081'},
+                'Subscription|GOOD': {'dst_group': 'HS', 'path_target': 'OTHERS', 'paths': 'proc/stat'},
+                'Subscription|BAD': {'dst_group': 'HS', 'path_target': 'OTHERS', 'paths': 'proc/stat,proc/cpuinfo'},
+                'Subscription|SHORT_STREAM': {'dst_group': 'HS', 'path_target': 'OTHERS', 'paths': 'proc/stat',
+                                              'report_type': 'stream', 'report_interval': '500'},
+            },
+        })
+
+    def test_telemetry_subscriptions_the_models_refuse_are_quarantined(self, tmp_path):
+        path = self.refused_paths_config(tmp_path)
+        sy = fake_sonic_yang({'TELEMETRY_CLIENT': {'dst_addr', 'dst_group', 'path_target', 'paths', 'report_type',
+                                                   'report_interval'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.telemetry_subscription_checks', return_value=list(SUBSCRIPTION_CHECKS)), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: TELEMETRY_CLIENT|Subscription|BAD dropped: paths 'proc/stat,proc/cpuinfo' names a path the " \
+               "telemetry service does not serve under OTHERS, which this image's models refuse".format(path) in printed
+        assert "{}: TELEMETRY_CLIENT|Subscription|SHORT_STREAM dropped: report_interval '500' is below 1000 for a " \
+               "stream to OTHERS, and the telemetry service sent nothing for it".format(path) in printed
+        assert quarantine == {'TELEMETRY_CLIENT': {
+            'Subscription|BAD': {'dst_group': 'HS', 'path_target': 'OTHERS', 'paths': 'proc/stat,proc/cpuinfo'},
+            'Subscription|SHORT_STREAM': {'dst_group': 'HS', 'path_target': 'OTHERS', 'paths': 'proc/stat',
+                                          'report_type': 'stream', 'report_interval': '500'}}}
+        with open(path) as f:
+            assert sorted(json.load(f)['TELEMETRY_CLIENT']) == ['DestinationGroup|HS', 'Subscription|GOOD']
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def test_telemetry_subscriptions_are_kept_when_the_models_carry_neither_rule(self, tmp_path):
+        path = self.refused_paths_config(tmp_path)
+        sy = fake_sonic_yang({'TELEMETRY_CLIENT': {'dst_addr', 'dst_group', 'path_target', 'paths', 'report_type',
+                                                   'report_interval'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        assert quarantine == {}
+        with open(path) as f:
+            assert len(json.load(f)['TELEMETRY_CLIENT']) == 4
+
+    def prefix_config(self, tmp_path):
+        return self.write_config(tmp_path, {
+            'PREFIX': {
+                'PL_S3_LO_V4|10|10.8.13.1/32|': {'action': 'permit'},
+                'PL_S3_LO_V4|20|10.2.0.0/16|16..24': {'action': 'permit'},
+            },
+        })
+
+    def test_prefix_row_with_a_masklength_range_the_models_refuse_is_quarantined(self, tmp_path):
+        path = self.prefix_config(tmp_path)
+        sy = fake_sonic_yang({'PREFIX': {'action'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.models_refuse_malformed_masklength_range', return_value=True), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: PREFIX|PL_S3_LO_V4|10|10.8.13.1/32| dropped: its masklength_range is not 'exact' or " \
+               "<low>..<high> with bounds 0 to 128".format(path) in printed
+        assert quarantine == {'PREFIX': {'PL_S3_LO_V4|10|10.8.13.1/32|': {'action': 'permit'}}}
+        with open(path) as f:
+            assert json.load(f)['PREFIX'] == {'PL_S3_LO_V4|20|10.2.0.0/16|16..24': {'action': 'permit'}}
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def test_prefix_rows_are_kept_when_the_models_accept_any_masklength_range(self, tmp_path):
+        path = self.prefix_config(tmp_path)
+        sy = fake_sonic_yang({'PREFIX': {'action'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        assert quarantine == {}
+        with open(path) as f:
+            assert len(json.load(f)['PREFIX']) == 2
+
+    def prefix_low_bound_config(self, tmp_path):
+        return self.write_config(tmp_path, {
+            'PREFIX': {
+                'PL|10|10.1.0.0/16|8..24': {'action': 'deny'},
+                'PL|20|10.2.0.0/16|16..24': {'action': 'permit'},
+            },
+        })
+
+    def test_prefix_row_with_a_low_bound_below_the_prefix_length_moves(self, tmp_path):
+        path = self.prefix_low_bound_config(tmp_path)
+        sy = fake_sonic_yang({'PREFIX': {'action'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.models_refuse_low_bound_below_prefix_length', return_value=True), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: PREFIX|PL|10|10.1.0.0/16|8..24 moved to PREFIX|PL|10|10.1.0.0/16|16..24: a masklength_range " \
+               "low bound below the prefix length matches nothing more".format(path) in printed
+        assert quarantine == {'PREFIX': {'PL|10|10.1.0.0/16|8..24': {'action': 'deny'}}}
+        with open(path) as f:
+            assert json.load(f)['PREFIX'] == {
+                'PL|10|10.1.0.0/16|16..24': {'action': 'deny'},
+                'PL|20|10.2.0.0/16|16..24': {'action': 'permit'},
+            }
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def test_prefix_rows_keep_their_low_bound_when_the_models_accept_it(self, tmp_path):
+        path = self.prefix_low_bound_config(tmp_path)
+        sy = fake_sonic_yang({'PREFIX': {'action'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        assert quarantine == {}
+        with open(path) as f:
+            assert set(json.load(f)['PREFIX']) == {'PL|10|10.1.0.0/16|8..24', 'PL|20|10.2.0.0/16|16..24'}
+
+    def bmp_collector_config(self, tmp_path):
+        return self.write_config(tmp_path, {
+            'BMP_TARGET': {'t5': {'mirror': 'false'}},
+            'BMP_TARGET_COLLECTOR': {
+                't5|192.0.2.9|0': {'min-retry': '1000', 'max-retry': '5000'},
+                't5|192.0.2.9|5000': {'min-retry': '5000', 'max-retry': '1000'},
+                't5|192.0.2.10|5000': {'min-retry': '1000', 'max-retry': '5000'},
+            },
+        })
+
+    def bmp_models(self):
+        return fake_sonic_yang({'BMP_TARGET': {'mirror'}, 'BMP_TARGET_COLLECTOR': {'min-retry', 'max-retry'}})
+
+    def test_bmp_collectors_the_models_refuse_are_repaired_and_quarantined(self, tmp_path):
+        path = self.bmp_collector_config(tmp_path)
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=self.bmp_models()), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.models_refuse_bmp_collector_port_zero', return_value=True), \
+                mock.patch('config.main.models_refuse_bmp_collector_retry_inversion', return_value=True), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: BMP_TARGET_COLLECTOR|t5|192.0.2.9|0 dropped: bgpd refuses BMP collector port 0".format(
+            path) in printed
+        assert "{}: BMP_TARGET_COLLECTOR|t5|192.0.2.9|5000 min-retry 5000 set to its max-retry 1000: the YANG " \
+               "model refuses a min-retry above max-retry".format(path) in printed
+        assert quarantine == {'BMP_TARGET_COLLECTOR': {
+            't5|192.0.2.9|0': {'min-retry': '1000', 'max-retry': '5000'},
+            't5|192.0.2.9|5000': {'min-retry': '5000'},
+        }}
+        with open(path) as f:
+            assert json.load(f)['BMP_TARGET_COLLECTOR'] == {
+                't5|192.0.2.9|5000': {'min-retry': '1000', 'max-retry': '1000'},
+                't5|192.0.2.10|5000': {'min-retry': '1000', 'max-retry': '5000'},
+            }
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def test_bmp_collectors_are_kept_when_the_models_accept_them(self, tmp_path):
+        path = self.bmp_collector_config(tmp_path)
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=self.bmp_models()), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        assert quarantine == {}
+        with open(path) as f:
+            assert len(json.load(f)['BMP_TARGET_COLLECTOR']) == 3
+
+    def dangling_interface_config(self, tmp_path):
+        return self.write_config(tmp_path, {
+            'PORT': {'Ethernet0': {'lanes': '0'}},
+            'STATIC_ROUTE': {'default|10.0.0.0/24': {'advertise': 'false'}, 'default|10.0.1.0/24': {}},
+            'STATIC_ROUTE_NEXTHOP': {
+                'default|10.0.0.0/24|10.1.1.1|Ethernet8': {'distance': '10'},
+                'default|10.0.1.0/24|10.1.1.1|Ethernet8': {'distance': '10'},
+                'default|10.0.1.0/24|10.1.1.1|Ethernet0': {'distance': '10'},
+            },
+        })
+
+    def dangling_interface_rules(self):
+        from utilities_common.dangling_interface_references import INTERFACE_REFERENCES, InterfaceRule
+        nexthop = next(spec for spec in INTERFACE_REFERENCES if spec.table == 'STATIC_ROUTE_NEXTHOP')
+        return {nexthop: InterfaceRule((), ('PORT',), 1)}
+
+    def test_static_route_nexthop_on_a_missing_interface_is_quarantined(self, tmp_path):
+        path = self.dangling_interface_config(tmp_path)
+        sy = fake_sonic_yang({'PORT': {'lanes'}, 'STATIC_ROUTE': {'advertise'}, 'STATIC_ROUTE_NEXTHOP': {'distance'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.interface_reference_rules', return_value=self.dangling_interface_rules()), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: STATIC_ROUTE_NEXTHOP|default|10.0.0.0/24|10.1.1.1|Ethernet8 dropped: ifname Ethernet8 is in " \
+               "none of PORT".format(path) in printed
+        assert "{}: STATIC_ROUTE|default|10.0.0.0/24 dropped: its last nexthop was dropped".format(path) in printed
+        assert quarantine == {
+            'STATIC_ROUTE': {'default|10.0.0.0/24': {'advertise': 'false'}},
+            'STATIC_ROUTE_NEXTHOP': {'default|10.0.0.0/24|10.1.1.1|Ethernet8': {'distance': '10'},
+                                     'default|10.0.1.0/24|10.1.1.1|Ethernet8': {'distance': '10'}},
+        }
+        with open(path) as f:
+            saved = json.load(f)
+        assert saved['STATIC_ROUTE'] == {'default|10.0.1.0/24': {}}
+        assert saved['STATIC_ROUTE_NEXTHOP'] == {'default|10.0.1.0/24|10.1.1.1|Ethernet0': {'distance': '10'}}
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def test_leaf_list_element_on_a_missing_interface_is_quarantined(self, tmp_path):
+        from utilities_common.dangling_interface_references import INTERFACE_REFERENCES, InterfaceRule
+        downlinks = next(spec for spec in INTERFACE_REFERENCES if spec.leaf == 'downlinks')
+        path = self.write_config(tmp_path, {
+            'PORT': {'Ethernet0': {'lanes': '0'}},
+            'MONITOR_LINK_GROUP': {'g1': {'uplinks': ['Ethernet0'], 'downlinks': ['Ethernet0', 'Ethernet8']}},
+        })
+        sy = fake_sonic_yang({'PORT': {'lanes'}, 'MONITOR_LINK_GROUP': {'uplinks', 'downlinks'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.interface_reference_rules',
+                           return_value={downlinks: InterfaceRule((), ('PORT', 'PORTCHANNEL'), 0)}), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: MONITOR_LINK_GROUP|g1 downlinks Ethernet8 dropped: in none of PORT, PORTCHANNEL".format(path) \
+            in printed
+        # The original list, so merging the quarantine back restores it.
+        assert quarantine == {'MONITOR_LINK_GROUP': {'g1': {'downlinks': ['Ethernet0', 'Ethernet8']}}}
+        with open(path) as f:
+            assert json.load(f)['MONITOR_LINK_GROUP'] == {'g1': {'uplinks': ['Ethernet0'], 'downlinks': ['Ethernet0']}}
+
+    def test_static_route_nexthops_are_kept_when_the_models_reference_no_table(self, tmp_path):
+        path = self.dangling_interface_config(tmp_path)
+        sy = fake_sonic_yang({'PORT': {'lanes'}, 'STATIC_ROUTE': {'advertise'}, 'STATIC_ROUTE_NEXTHOP': {'distance'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.interface_reference_rules', return_value={}), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        assert quarantine == {}
+        with open(path) as f:
+            assert len(json.load(f)['STATIC_ROUTE_NEXTHOP']) == 3
+
+    def test_unreadable_interface_rules_leave_the_file_untouched(self, tmp_path):
+        path = self.dangling_interface_config(tmp_path)
+        with open(path) as f:
+            original = json.load(f)
+        sy = fake_sonic_yang({'PORT': {'lanes'}, 'STATIC_ROUTE': {'advertise'}, 'STATIC_ROUTE_NEXTHOP': {'distance'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.interface_reference_rules',
+                           side_effect=AttributeError("no union_member_types")), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)), \
+                mock.patch('config.main.log.log_warning') as log_warning:
+            assert config.reconcile_config_file_with_yang_models(path) == {}
+
+        with open(path) as f:
+            assert json.load(f) == original
+        assert not os.path.exists(path + config.CONFIG_DB_QUARANTINE_SUFFIX)
+        log_warning.assert_called_once_with(
+            "config reload: could not reconcile {} against YANG models: no union_member_types".format(path))
+
+    def snmp_config(self, tmp_path):
+        return self.write_config(tmp_path, {
+            'MGMT_VRF_CONFIG': {'vrf_global': {'mgmtVrfEnabled': 'false'}},
+            'VRF': {'Vrf_data': {}},
+            'SNMP_AGENT_ADDRESS_CONFIG': {
+                '10.0.0.1|161|mgmt': {},
+                '10.0.0.2|161|Vrf_gone': {},
+                '10.0.0.3|161|Vrf_data': {},
+            },
+            'SNMP_TRAP_CONFIG': {
+                'v2TrapDest': {'DestIp': '10.2.0.1', 'DestPort': '162', 'vrf': 'mgmt', 'Community': 'public'},
+            },
+        })
+
+    def snmp_models(self):
+        return fake_sonic_yang({'MGMT_VRF_CONFIG': {'mgmtVrfEnabled'}, 'VRF': set(),
+                                'SNMP_AGENT_ADDRESS_CONFIG': set(),
+                                'SNMP_TRAP_CONFIG': {'DestIp', 'DestPort', 'vrf', 'Community'}})
+
+    def test_snmp_rows_whose_vrf_the_models_refuse_are_repaired_or_quarantined(self, tmp_path):
+        path = self.snmp_config(tmp_path)
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=self.snmp_models()), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.models_refuse_snmp_vrf_conflicts', return_value=True), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert "{}: SNMP_AGENT_ADDRESS_CONFIG|10.0.0.2|161|Vrf_gone dropped: VRF Vrf_gone is not in the VRF " \
+               "table".format(path) in printed
+        assert "{}: SNMP_TRAP_CONFIG|v2TrapDest vrf set to None: the management VRF is not enabled, so traps " \
+               "were sent from the default VRF".format(path) in printed
+        assert quarantine == {
+            'SNMP_AGENT_ADDRESS_CONFIG': {'10.0.0.1|161|mgmt': {}, '10.0.0.2|161|Vrf_gone': {}},
+            'SNMP_TRAP_CONFIG': {'v2TrapDest': {'vrf': 'mgmt'}},
+        }
+        with open(path) as f:
+            saved = json.load(f)
+        assert saved['SNMP_AGENT_ADDRESS_CONFIG'] == {'10.0.0.1|161|default': {}, '10.0.0.3|161|Vrf_data': {}}
+        assert saved['SNMP_TRAP_CONFIG']['v2TrapDest']['vrf'] == 'None'
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def test_snmp_rows_are_kept_when_the_models_accept_their_vrf(self, tmp_path):
+        path = self.snmp_config(tmp_path)
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=self.snmp_models()), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.models_refuse_snmp_vrf_conflicts', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        assert quarantine == {}
+        with open(path) as f:
+            assert len(json.load(f)['SNMP_AGENT_ADDRESS_CONFIG']) == 3
+
+    ACL_MODELS = {'ACL_TABLE': {'policy_desc', 'services', 'stage', 'type'},
+                  'ACL_RULE': {'PACKET_ACTION', 'PRIORITY', 'SRC_IP'}}
+
+    def acl_scope(self, rules, tables=None):
+        """One scope with the CTRLPLANE table SSH_ONLY and `rules`, {'<table>|<rule>': PRIORITY}."""
+        acl_tables = {'SSH_ONLY': {'policy_desc': 'SSH_ONLY', 'services': ['SSH'], 'stage': 'ingress',
+                                   'type': 'CTRLPLANE'}}
+        acl_tables.update(tables or {})
+        return {
+            'ACL_TABLE': acl_tables,
+            'ACL_RULE': {key: {'PACKET_ACTION': 'ACCEPT', 'PRIORITY': priority, 'SRC_IP': '192.0.2.{}/32'.format(i)}
+                         for i, (key, priority) in enumerate(sorted(rules.items()))},
+        }
+
+    def reconcile_acl(self, path, refuse=True, is_multi_asic=False):
+        """Reconcile `path` with models that refuse a shared CTRLPLANE PRIORITY when `refuse` is set."""
+        sy = fake_sonic_yang(self.ACL_MODELS)
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=is_multi_asic), \
+                mock.patch('config.main.models_refuse_duplicate_ctrlplane_priority', return_value=refuse), \
+                mock.patch('config.main.yang_model_field_names', side_effect=lambda c: set(c)), \
+                mock.patch('config.main.click.secho') as secho, \
+                mock.patch('config.main.log.log_warning') as log_warning:
+            quarantine = config.reconcile_config_file_with_yang_models(path)
+        return (quarantine, [c.args[0] for c in secho.call_args_list],
+                [c.args[0] for c in log_warning.call_args_list])
+
+    def test_ctrlplane_acl_rules_sharing_a_priority_are_renumbered_and_recorded(self, tmp_path):
+        original = self.acl_scope({'SSH_ONLY|RULE_A': '10000', 'SSH_ONLY|RULE_B': '10000',
+                                   'SSH_ONLY|RULE_KEEP_MGMT': '10010'})
+        path = self.write_config(tmp_path, original)
+
+        quarantine, printed, warnings = self.reconcile_acl(path)
+
+        reason = ("ACL_RULE|SSH_ONLY|RULE_B PRIORITY changed from 10000 to 9999: rules RULE_A and RULE_B of CTRLPLANE "
+                  "table SSH_ONLY shared PRIORITY 10000, and only one rule of a CTRLPLANE table may use a PRIORITY; "
+                  "in name order: RULE_A keeps PRIORITY 10000; RULE_B moved to 9999")
+        assert "{}: {}".format(path, reason) in printed
+        assert "config reload: {}: {}".format(path, reason) in warnings
+        assert quarantine == {'ACL_RULE': {'SSH_ONLY|RULE_B': {'PRIORITY': '10000'}}}
+        expected = copy.deepcopy(original)
+        expected['ACL_RULE']['SSH_ONLY|RULE_B']['PRIORITY'] = '9999'
+        with open(path) as f:
+            assert json.load(f) == expected
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def test_ctrlplane_acl_rules_after_a_shared_priority_shift_down_and_are_recorded(self, tmp_path):
+        original = self.acl_scope({'SSH_ONLY|RULE_A': '10000', 'SSH_ONLY|RULE_B': '10000',
+                                   'SSH_ONLY|RULE_BELOW': '9999', 'SSH_ONLY|RULE_ABOVE': '10001'})
+        path = self.write_config(tmp_path, original)
+
+        quarantine, printed, warnings = self.reconcile_acl(path)
+
+        reason = ("ACL_RULE|SSH_ONLY|RULE_BELOW PRIORITY changed from 9999 to 9998: moved to keep its place among the "
+                  "rules of CTRLPLANE table SSH_ONLY after rules that shared a PRIORITY got one each")
+        assert "{}: {}".format(path, reason) in printed
+        assert "config reload: {}: {}".format(path, reason) in warnings
+        assert quarantine == {'ACL_RULE': {'SSH_ONLY|RULE_B': {'PRIORITY': '10000'},
+                                           'SSH_ONLY|RULE_BELOW': {'PRIORITY': '9999'}}}
+        expected = copy.deepcopy(original)
+        expected['ACL_RULE']['SSH_ONLY|RULE_B']['PRIORITY'] = '9999'
+        expected['ACL_RULE']['SSH_ONLY|RULE_BELOW']['PRIORITY'] = '9998'
+        with open(path) as f:
+            assert json.load(f) == expected
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def test_ctrlplane_acl_table_with_more_rules_than_the_range_has_values_is_left_unchanged(self, tmp_path):
+        original = self.acl_scope({'SSH_ONLY|RULE_A': '1', 'SSH_ONLY|RULE_B': '1', 'SSH_ONLY|RULE_C': '0'})
+        path = self.write_config(tmp_path, original)
+
+        # A range of two values for three rules.
+        with mock.patch('utilities_common.ctrlplane_acl_priority.PRIORITY_MAX', 1):
+            quarantine, printed, warnings = self.reconcile_acl(path)
+
+        reason = ("CTRLPLANE table SSH_ONLY left unchanged: it has 3 rules with a PRIORITY in 0..1, more than the "
+                  "range has values, so they cannot each have their own")
+        assert "{}: {}".format(path, reason) in printed
+        assert "config reload: {}: {}".format(path, reason) in warnings
+        assert quarantine == {}
+        with open(path) as f:
+            assert json.load(f) == original
+        assert not os.path.exists(path + config.CONFIG_DB_QUARANTINE_SUFFIX)
+
+    @pytest.mark.parametrize('rules,tables', [
+        # Every PRIORITY of the CTRLPLANE table is used once.
+        ({'SSH_ONLY|RULE_A': '10000', 'SSH_ONLY|RULE_B': '10001'}, None),
+        # Rules of an L3 table share a PRIORITY next to a CTRLPLANE table that uses it too.
+        ({'SSH_ONLY|RULE_A': '10000', 'DATAACL|RULE_1': '10000', 'DATAACL|RULE_2': '10000'},
+         {'DATAACL': {'policy_desc': 'DATAACL', 'stage': 'ingress', 'type': 'L3'}}),
+    ])
+    def test_file_without_a_shared_ctrlplane_priority_is_left_alone(self, tmp_path, rules, tables):
+        path = self.write_config(tmp_path, self.acl_scope(rules, tables))
+        with open(path) as f:
+            before = f.read()
+
+        quarantine, printed, _ = self.reconcile_acl(path)
+
+        assert quarantine == {}
+        assert printed == []
+        with open(path) as f:
+            assert f.read() == before
+        assert not os.path.exists(path + config.CONFIG_DB_QUARANTINE_SUFFIX)
+
+    def test_ctrlplane_acl_rules_sharing_a_priority_are_kept_when_the_models_accept_them(self, tmp_path):
+        path = self.write_config(tmp_path, self.acl_scope({'SSH_ONLY|RULE_A': '10000',
+                                                           'SSH_ONLY|RULE_B': '10000'}))
+        with open(path) as f:
+            before = f.read()
+
+        quarantine, _, _ = self.reconcile_acl(path, refuse=False)
+
+        assert quarantine == {}
+        with open(path) as f:
+            assert f.read() == before
+        assert not os.path.exists(path + config.CONFIG_DB_QUARANTINE_SUFFIX)
+
+    def test_multi_asic_file_renumbers_ctrlplane_acl_rules_per_scope(self, tmp_path):
+        host = self.acl_scope({'SSH_ONLY|RULE_A': '10000', 'SSH_ONLY|RULE_B': '10001'})
+        asic0 = self.acl_scope({'SSH_ONLY|RULE_A': '10000', 'SSH_ONLY|RULE_B': '10000'})
+        path = self.write_config(tmp_path, {'localhost': host, 'asic0': asic0})
+
+        quarantine, printed, _ = self.reconcile_acl(path, is_multi_asic=True)
+
+        assert quarantine == {'asic0': {'ACL_RULE': {'SSH_ONLY|RULE_B': {'PRIORITY': '10000'}}}}
+        assert any(line.startswith("{}: asic0: ACL_RULE|SSH_ONLY|RULE_B PRIORITY changed from 10000 to 9999:"
+                                   .format(path)) for line in printed)
+        expected_asic0 = copy.deepcopy(asic0)
+        expected_asic0['ACL_RULE']['SSH_ONLY|RULE_B']['PRIORITY'] = '9999'
+        with open(path) as f:
+            assert json.load(f) == {'localhost': host, 'asic0': expected_asic0}
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def test_evpn_nvo_beside_a_vnet_is_pinned_to_per_vni(self, tmp_path):
+        path = self.write_config(tmp_path, {
+            'VXLAN_TUNNEL': {'vtep1': {'src_ip': '10.0.0.1'}},
+            'VXLAN_TUNNEL_MAP': {'vtep1|map_1000_Vlan100': {'vlan': 'Vlan100', 'vni': '1000'}},
+            'VXLAN_EVPN_NVO': {'nvo1': {'source_vtep': 'vtep1'}},
+            'VNET': {'Vnet1': {'vxlan_tunnel': 'vtep1', 'vni': '2000'}},
+        })
+        sy = fake_sonic_yang({'VXLAN_TUNNEL': {'src_ip'},
+                              'VXLAN_TUNNEL_MAP': {'vlan', 'vni'},
+                              'VXLAN_EVPN_NVO': {'source_vtep', 'kernel_mode'},
+                              'VNET': {'vxlan_tunnel', 'vni'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        printed = [c.args[0] for c in secho.call_args_list]
+        assert printed == ["{}: VXLAN_EVPN_NVO|nvo1 kernel_mode set to per_vni because the switch "
+                           "has a VNET".format(path)]
+        # Nothing was dropped, so there is no quarantine file.
+        assert quarantine == {}
+        assert not os.path.exists(path + config.CONFIG_DB_QUARANTINE_SUFFIX)
+        with open(path) as f:
+            assert json.load(f)['VXLAN_EVPN_NVO'] == {
+                'nvo1': {'source_vtep': 'vtep1', 'kernel_mode': 'per_vni'}}
+
+    def test_evpn_nvo_is_not_pinned_by_models_without_kernel_mode(self, tmp_path):
+        nvo_config = {
+            'VXLAN_TUNNEL': {'vtep1': {'src_ip': '10.0.0.1', 'dst_ip': '10.0.0.2'}},
+            'VXLAN_EVPN_NVO': {'nvo1': {'source_vtep': 'vtep1'}},
+        }
+        path = self.write_config(tmp_path, nvo_config)
+        sy = fake_sonic_yang({'VXLAN_TUNNEL': {'src_ip', 'dst_ip'},
+                              'VXLAN_EVPN_NVO': {'source_vtep'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            with mock.patch('config.main.click.secho') as secho:
+                quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        secho.assert_not_called()
+        assert quarantine == {}
+        with open(path) as f:
+            assert json.load(f) == nvo_config
+
+    def test_evpn_nvo_pin_and_a_drop_share_one_rewrite(self, tmp_path):
+        path = self.write_config(tmp_path, {
+            'VXLAN_TUNNEL': {'vtep1': {'src_ip': '10.0.0.1', 'dst_ip': '10.0.0.2'}},
+            'VXLAN_EVPN_NVO': {'nvo1': {'source_vtep': 'vtep1'}},
+            'LINK_DEBOUNCE': {'Ethernet0': {'link_down_delay': '5000'}},
+        })
+        sy = fake_sonic_yang({'VXLAN_TUNNEL': {'src_ip', 'dst_ip'},
+                              'VXLAN_EVPN_NVO': {'source_vtep', 'kernel_mode'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        assert quarantine == {'LINK_DEBOUNCE': {'Ethernet0': {'link_down_delay': '5000'}}}
+        with open(path) as f:
+            assert json.load(f) == {
+                'VXLAN_TUNNEL': {'vtep1': {'src_ip': '10.0.0.1', 'dst_ip': '10.0.0.2'}},
+                'VXLAN_EVPN_NVO': {'nvo1': {'source_vtep': 'vtep1', 'kernel_mode': 'per_vni'}},
+            }
+        with open(path + config.CONFIG_DB_QUARANTINE_SUFFIX) as f:
+            assert json.load(f) == quarantine
+
+    def test_file_matching_the_models_is_left_alone(self, tmp_path):
+        original = {'DEVICE_METADATA': {'localhost': {'hostname': 'humm169'}}}
+        path = self.write_config(tmp_path, original)
+        sy = fake_sonic_yang({'DEVICE_METADATA': {'hostname'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=False), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            assert config.reconcile_config_file_with_yang_models(path) == {}
+
+        with open(path) as f:
+            assert json.load(f) == original
+        assert not os.path.exists(path + config.CONFIG_DB_QUARANTINE_SUFFIX)
+
+    def test_multi_asic_file_is_quarantined_per_scope(self, tmp_path):
+        path = self.write_config(tmp_path, {
+            'localhost': {'DEVICE_METADATA': {'localhost': {'hostname': 'humm169'}}},
+            'asic0': {'DEVICE_METADATA': {
+                'localhost': {'hostname': 'humm169-asic0',
+                              'orch_southbound_zmq_enabled': 'true'}}},
+        })
+        sy = fake_sonic_yang({'DEVICE_METADATA': {'hostname'}})
+
+        with mock.patch('config.main.sonic_yang.SonicYang', return_value=sy), \
+                mock.patch('config.main.multi_asic.is_multi_asic', return_value=True), \
+                mock.patch('config.main.yang_model_field_names',
+                           side_effect=lambda c: set(c)):
+            quarantine = config.reconcile_config_file_with_yang_models(path)
+
+        # Only asic0 had anything to drop, so only asic0 gets a scope entry and
+        # the result stays namespace keyed rather than collapsing to tables.
+        assert quarantine == {'asic0': {'DEVICE_METADATA': {
+            'localhost': {'orch_southbound_zmq_enabled': 'true'}}}}
+        with open(path) as f:
+            assert json.load(f) == {
+                'localhost': {'DEVICE_METADATA': {'localhost': {'hostname': 'humm169'}}},
+                'asic0': {'DEVICE_METADATA': {'localhost': {'hostname': 'humm169-asic0'}}},
+            }
+
+    def test_fails_open_and_leaves_the_file_untouched(self, tmp_path):
+        original = {'DEVICE_METADATA': {'localhost': {'hostname': 'humm169'}}}
+        path = self.write_config(tmp_path, original)
+
+        with mock.patch('config.main.sonic_yang.SonicYang',
+                        side_effect=Exception("no yang models")):
+            assert config.reconcile_config_file_with_yang_models(path) == {}
+
+        with open(path) as f:
+            assert json.load(f) == original
+        assert not os.path.exists(path + config.CONFIG_DB_QUARANTINE_SUFFIX)
+
+>>>>>>> 6e675517 (NOS-24280: [db_migrator] Raise a prefix-set masklength range low bound to the prefix length (#1523))
 
 class TestRestartServicesMonitOrdering(object):
     """Regression test for sonic-net/sonic-utilities#4774.

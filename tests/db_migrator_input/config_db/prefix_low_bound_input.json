@@ -1,0 +1,35 @@
+{
+    "VERSIONS|DATABASE": {
+        "VERSION": "version_202605_01"
+    },
+    "PREFIX_SET|PL_V4": {
+        "mode": "IPv4"
+    },
+    "PREFIX_SET|PL_V6": {
+        "mode": "IPv6"
+    },
+    "PREFIX|PL_V4|10|10.1.0.0/16|8..24": {
+        "action": "deny"
+    },
+    "PREFIX|PL_V4|20|10.2.0.0/16|16..24": {
+        "action": "permit"
+    },
+    "PREFIX|PL_V4|30|10.3.0.0/16|exact": {
+        "action": "permit"
+    },
+    "PREFIX|PL_V4|10.4.0.0/16|16..32": {
+        "action": "permit"
+    },
+    "PREFIX|PL_V4|10.4.0.0/16|0..32": {
+        "action": "deny"
+    },
+    "PREFIX|PL_V6|2001:db8::/48|32..64": {
+        "action": "permit"
+    },
+    "PREFIX|PL_V6|2001:db8::/48|48..128": {
+        "action": "permit"
+    },
+    "PREFIX|PL_V6|2001:db8::/48|16..128": {
+        "action": "permit"
+    }
+}
